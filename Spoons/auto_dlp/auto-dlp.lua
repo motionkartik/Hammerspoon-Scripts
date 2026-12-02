@@ -1,104 +1,103 @@
--- Auto-dlp by @motionkartik
-
--- ── Paths ──
-local HOME         = os.getenv("HOME")
-local DOWNLOAD_DIR = HOME .. "/Downloads/Auto-dlp"
-local WORK_ROOT    = DOWNLOAD_DIR .. "/.work"   -- per-download scratch dirs (hidden in Finder)
-local HISTORY_FILE = HOME .. "/Library/Application Support/Hammerspoon/video_history.txt"
-local YTDLP        = "/opt/homebrew/bin/yt-dlp"
-local NODE         = "/opt/homebrew/bin/node"
-local FFMPEG_DIR   = "/opt/homebrew/bin"
-local FFMPEG       = FFMPEG_DIR .. "/ffmpeg"
-local FFPROBE      = FFMPEG_DIR .. "/ffprobe"
-local OPEN         = "/usr/bin/open"
-
--- ── Config ──
-local COUNTDOWN_SECONDS  = 5
-local MAX_HISTORY        = 500
-local INACTIVITY_TIMEOUT = 180   -- seconds with NO yt-dlp output before a download is treated as stalled
-local MAX_CONCURRENT     = 2
-local CONCURRENT_FRAGS   = 4
-local COOKIE_BROWSER     = "chrome" -- Change to: "safari", "firefox", "edge", "brave", etc.
-
--- Cookies: every download first runs WITHOUT cookies. Only if that attempt fails
--- is it retried once with --cookies-from-browser.
-local REMEMBER_COOKIE_HOSTS = true  -- once a site needed cookies, start its later downloads with them
-                                    -- (until Hammerspoon reloads). false = always try without first.
-
--- H.264 conversion
-local TRANSCODE_TO_H264  = true   -- convert non-H.264 video after download
-local PREFER_SOURCE_H264 = true   -- true: take H.264 (usually <=1080p on YouTube) over 4K VP9, no conversion
-                                  -- false: take best quality, then convert when needed
-local USE_HW_ENCODER     = true   -- h264_videotoolbox (fast) vs libx264 (smaller / better quality)
-local VT_QUALITY        = 65      -- videotoolbox -q:v (1-100, higher = better)
-local X264_CRF           = 20     -- libx264 quality (lower = better / larger)
-
--- ── State ──
-local menubar          = nil
-local queue            = {}
-local history          = {}
-local cookieHosts      = {}     -- domain -> true, for sites that needed cookies this session
-local pendingBatch     = nil
-local pendingBatchMode = nil    -- mode the pending batch was detected under ("video" / "audio"), locked at detection time
-local pendingDeadline  = nil    -- absolute time (hs.timer.secondsSinceEpoch) the countdown ends
-local pendingTimer     = nil
-
--- mode: "idle" | "video" | "audio"
-local MODES  = { "idle", "video", "audio" }
-local mode   = "idle"
-
-local ICONS = {
-  idle  = "⏸",
-  video = "▶",
-  audio = "♪",
-}
-
-local MODE_LABELS = {
-  idle  = "Idle",
-  video = "Video",
-  audio = "Audio",
-}
-
-local MODE_MESSAGES = {
-  idle  = "Clipboard monitoring paused",
-  video = "New links will download as Video",
-  audio = "New links will download as Audio",
-}
-
-local lastMenu = {}   -- most recently built menu table, shown on right-click via popupMenu
-
--- activeSlots[key] = slot table. key = "video|<url>" or "audio|<url>", so the same
--- URL can be fetched as both video and audio. Each slot carries its own `cancelled`
--- flag, so late callbacks from a killed task can never touch a newer slot.
-local activeSlots = {}
-local slotCounter = 0
-local clipboardWatcher = nil
-local rightClickWatcher = nil
-local cleanupTimer = nil
-
--- Forward declarations (assigned further down).
-local cancelSlot, processQueue, updateMenu, launchYtdlp
-
-local dialogWebview    = nil   -- the manual "Download from URL" webview, when open
-local dialogController = nil   -- its hs.webview.usercontent controller; must stay
-                               -- referenced or GC drops the message callback
-
--- ── Small helpers ──
-local function makeKey(url, audioOnly)
-  return (audioOnly and "audio|" or "video|") .. url
+-- Auto-dlp by @motionkartik | V2.4
+-- Hammerspoon Lua; download only media you have permission to save.
+local HOME = os.getenv('HOME')
+local DOWNLOAD_DIR = HOME .. '/Downloads/Auto-dlp'
+local WORK_ROOT = DOWNLOAD_DIR .. '/.work'
+local STATE = HOME .. '/Library/Application Support/Hammerspoon/auto-dlp-v2.json'
+local MAX_DOWNLOADS, MAX_CONVERSIONS, MAX_PER_HOST = 3, 1, 2
+local MAX_ATTEMPTS, STALL_SECONDS, MERGE_SECONDS = 3, 180, 900
+local USE_HW_ENCODER = true
+local FRAGMENTS, COOKIE_TTL, MAX_HISTORY = 8, 86400, 2000
+local COOKIE_BROWSER, MIN_FREE_KB = 'chrome', 1024*1024
+local VT_QUALITY, X264_CRF = 65, 20
+local OPEN = '/usr/bin/open'
+local menubar, clipboardWatcher, rightClickWatcher, cleanupTimer
+local dialogWebview, dialogController, popupWatcher
+local closePopup, openPopup
+local mode, profile = 'idle', 'Editing'
+local MODES = {'idle','video','audio'}
+local ICONS = {idle='⏸',video='▶',audio='♪'}
+local MODE_LABELS = {idle='Idle',video='Video',audio='Audio'}
+local MODE_MESSAGES = {idle='Clipboard monitoring paused',video='New links will download as Video',audio='New links will download as Audio'}
+local lastMenu = {}
+local jobs, queue, postqueue, failed, active = {}, {}, {}, {}, {}
+local qHead, qTail, pHead, pTail = 1, 0, 1, 0
+local function pushDownload(j) qTail=qTail+1; queue[qTail]=j end
+local function pushPost(j) pTail=pTail+1; postqueue[pTail]=j end
+local history, cookieHosts, hostCooldown, identities = {}, {}, {}, {}
+local seq, stopped, maintenance = 0, false, false
+local processQueue, updateMenu, enqueue, cancelSlot
+local function shorten(s,n) s=tostring(s or ''); return #s<=n and s or s:sub(1,n-1)..'…' end
+local function openPath(...) local t=hs.task.new(OPEN,function() end,{...}); if t then t:start() end end
+local function redact(s)
+  return tostring(s or ''):gsub('https?://[^%s]+','[URL]'):gsub('[Cc]ookie[^\n]*','[cookie detail redacted]')
 end
-
-local function shorten(s, n)
-  s = tostring(s or "")
-  if #s <= n then return s end
-  return s:sub(1, n - 1) .. "…"
+local function log(s) print('Auto-dlp: '..redact(s)) end
+local function read(path) local f=io.open(path,'rb'); if not f then return nil end; local v=f:read('*a'); f:close(); return v end
+local function decode(s) local ok,v=pcall(hs.json.decode,s or ''); if ok then return v end end
+local function exists(p) local a=p and hs.fs.attributes(p); return a and a.mode=='file' and a.size>0 end
+local function mkdir(p)
+  local kind=hs.fs.attributes(p,'mode'); if kind then return kind=='directory' end
+  local parent=p:match('^(.*)/[^/]+$'); if parent and parent~='' and not mkdir(parent) then return false end
+  return hs.fs.mkdir(p)
 end
-
--- Launch /usr/bin/open without a shell, so paths never need quoting.
-local function openPath(...)
-  hs.task.new(OPEN, function() end, { ... }):start()
+local function discover(name)
+  for _,d in ipairs({'/opt/homebrew/bin','/usr/local/bin',HOME..'/.local/bin','/usr/bin'}) do
+    local p=d..'/'..name; if hs.fs.attributes(p,'mode')=='file' then return p end
+  end
+  for d in (os.getenv('PATH') or ''):gmatch('[^:]+') do
+    if d:sub(1,1)=='/' and hs.fs.attributes(d..'/'..name,'mode')=='file' then return d..'/'..name end
+  end
 end
-
+local deps={}
+local function discoverAll() for _,n in ipairs({'yt-dlp','ffmpeg','ffprobe','node','deno','brew'}) do deps[n]=discover(n) end end
+discoverAll()
+local function saveState()
+  local ok,data=pcall(hs.json.encode,{history=history,cookies=cookieHosts,profile=profile})
+  if not ok or not data then return end
+  local f=io.open(STATE..'.tmp','w'); if not f then return end
+  f:write(data); f:close(); if not os.rename(STATE..'.tmp',STATE) then log('State write failed') end
+end
+local saved=decode(read(STATE)); if type(saved)~='table' then saved={} end
+if type(saved.history)=='table' then history=saved.history end
+if type(saved.cookies)=='table' then cookieHosts=saved.cookies end
+if saved.profile=='Fast' or saved.profile=='Original' or saved.profile=='Editing' then profile=saved.profile end
+local domains={'youtube.com','youtu.be','instagram.com','facebook.com','fb.watch','x.com','twitter.com','tiktok.com','vimeo.com','pinterest.com'}
+local function host(url)
+  local h=url:match('^https?://([^/%?#]+)'); if not h or h:find('@',1,true) then return nil end
+  h=h:lower():gsub(':%d+$',''); return h
+end
+local function domain(url)
+  local h=host(url); if not h then return nil end
+  for _,d in ipairs(domains) do if h==d or h:sub(-#d-1)=='.'..d then return d end end
+end
+local function hostKey(url)
+  local d=domain(url) or host(url) or 'unknown'
+  if d=='youtu.be' then return 'youtube.com' elseif d=='twitter.com' then return 'x.com' elseif d=='fb.watch' then return 'facebook.com' end; return d
+end
+local function normalize(url)
+  local d=domain(url)
+  if d=='youtube.com' or d=='youtu.be' then
+    local id=url:match('[?&]v=([%w_-]+)') or url:match('/shorts/([%w_-]+)') or url:match('/live/([%w_-]+)') or (d=='youtu.be' and url:match('youtu%.be/([%w_-]+)'))
+    if id and #id==11 then return 'https://www.youtube.com/watch?v='..id end
+  elseif d=='instagram.com' then
+    local id=url:match('/reel/([%w_-]+)') or url:match('/p/([%w_-]+)') or url:match('/tv/([%w_-]+)')
+    if id then return 'instagram:'..id end
+  elseif d=='x.com' or d=='twitter.com' then
+    local id=url:match('/status/(%d+)'); if id then return 'twitter:'..id end
+  end
+  return url
+end
+local function keyFor(url,a,p) return (a and 'audio' or p)..'|'..normalize(url) end
+local function historyHit(k)
+  local v=history[k]; if type(v)=='table' and exists(v.path) then return true end
+  history[k]=nil; return false
+end
+local function record(k,path) history[k]={path=path,time=os.time()} end
+local function trimHistory()
+  local keys={}; for k,v in pairs(history) do if type(v)=='table' then keys[#keys+1]={k=k,t=v.time or 0} else history[k]=nil end end
+  table.sort(keys,function(a,b) return a.t>b.t end); for i=MAX_HISTORY+1,#keys do history[keys[i].k]=nil end
+end
 -- ── Custom notifications ──
 -- Aural-style canvas panels shown under the menubar icon. Unlike hs.notify,
 -- these can carry clickable buttons. One notification shows at a time; the
@@ -167,7 +166,8 @@ local function safeDynamicText(spec)
 end
 
 showNextNotification = function()
-  if notifCanvas then return end
+  if stopped then return end
+  if notifCanvas or dialogWebview then return end
 
   local spec = table.remove(notifyQueue, 1)
   if not spec then currentNotif = nil; return end
@@ -345,6 +345,7 @@ showNextNotification = function()
 end
 
 local function notify(spec)
+  if stopped then return end
   -- Rapid repeats with the same tag (e.g. clicking through modes back-to-back)
   -- should not queue up behind each other. If one with this tag is already
   -- showing, drop it instantly and let the newest take its place.
@@ -361,600 +362,427 @@ local function notify(spec)
   if not notifCanvas then showNextNotification() end
 end
 
-local function notifyDownloadStarted(url, audioOnly)
-  local key = makeKey(url, audioOnly)
-  notify({
-      icon  = audioOnly and ICONS.audio or ICONS.video,
-      title = "Download Started",
-      message = (audioOnly and "Audio" or "Video") .. " • " .. url,
-      duration = 8,
-      buttons = {
-          { label = "Cancel", fn = function() cancelSlot(key) end },
-      },
-  })
+-- Engine. File-based yt-dlp result protocol avoids late streaming callback races.
+local function cleanup(j)
+  if j.dir and j.dir:sub(1,#WORK_ROOT+1)==WORK_ROOT..'/' then
+    local t=hs.task.new('/bin/rm',function() end,{'-rf',j.dir}); if t then t:start() end
+  end
 end
-
-local function notifyComplete(filePath, audioOnly)
-  if filePath and hs.fs.attributes(filePath) then
-      local name = filePath:match("([^/]+)$") or (audioOnly and "Audio" or "Video")
-      notify({
-          icon  = "✅",
-          title = "Download Complete",
-          message = name,
-          duration = 8,
-          buttons = {
-              { label = "Show in Finder", fn = function() openPath("-R", filePath) end },
-              { label = "Open",           fn = function() openPath(filePath) end },
-          },
-      })
+local function taskStart(path,args,done,stream)
+  if not path then return nil end
+  local ok,t=pcall(function() if stream then return hs.task.new(path,done,stream,args) else return hs.task.new(path,done,args) end end)
+  if not ok or not t then return nil end
+  local good,result=pcall(function() return t:start() end)
+  if not good or not result then return nil end
+  if stream then pcall(function() t:closeInput() end) end
+  return t
+end
+-- A separate process group lets cancellation include yt-dlp's FFmpeg/JS children.
+-- On systems without the macOS system Perl, fall back to direct task termination.
+local GROUP_WRAPPER = [[use POSIX (); POSIX::setpgid(0,0) or die "setpgid: $!"; exec @ARGV or die "exec: $!"]]
+local function signalTask(j,force)
+  local t=j.task; if not t then return end
+  local ok,pid=pcall(function() return t:pid() end)
+  if j.grouped and ok and type(pid)=='number' and pid>1 then
+    -- Check group membership before sending a signal to a negative PID.
+    local script=[[my ($sig,$pid)=@ARGV; if (getpgrp($pid)==$pid) { kill $sig,-$pid } else { kill $sig,$pid }]]
+    taskStart('/usr/bin/perl',{'-e',script,force and 'KILL' or 'TERM',tostring(pid)},function() end)
+  elseif force and ok and type(pid)=='number' and pid>1 then
+    taskStart('/bin/kill',{'-KILL',tostring(pid)},function() end)
+  else pcall(function() t:terminate() end) end
+  if not force then j.stopRequested=hs.timer.secondsSinceEpoch() end
+end
+local function releaseIdentity(j) if j.identity and identities[j.identity]==j then identities[j.identity]=nil end end
+local function removeJob(j) active[j.id]=nil; if jobs[j.key]==j then jobs[j.key]=nil end; releaseIdentity(j) end
+local function retryJob(j)
+  if failed[j.id]~=j then return end
+  if enqueue(j.url,j.audio,true,j.profile,j) then failed[j.id]=nil; updateMenu() end
+end
+local function fail(j,reason)
+  removeJob(j); j.stage='failed'; j.reason=shorten(redact(reason),120); failed[j.id]=j
+  log(j.reason)
+  if not stopped then notify({icon='❌',title='Download Failed',message=j.reason,duration=10,buttons={{label='Retry',fn=function() retryJob(j) end}}}); processQueue() end
+end
+local completedBatch, completionTimer={},nil
+local function complete(j,path)
+  record(j.key,path); if j.identity then record(j.identity,path) end; trimHistory(); saveState()
+  removeJob(j); cleanup(j)
+  completedBatch[#completedBatch+1]=path
+  if not completionTimer then completionTimer=hs.timer.doAfter(0.8,function()
+    completionTimer=nil; local files=completedBatch; completedBatch={}
+    if stopped then return end
+    local p=files[1]; local buttons=#files==1 and {{label='Show in Finder',fn=function() openPath('-R',p) end},{label='Open',fn=function() openPath(p) end}} or {{label='Open Folder',fn=function() openPath(DOWNLOAD_DIR) end}}
+    notify({icon='✅',title=#files==1 and 'Download Complete' or (#files..' Downloads Complete'),message=#files==1 and p:match('[^/]+$') or 'Saved to Auto-dlp',buttons=buttons})
+  end) end
+  processQueue()
+end
+local function publish(j,p,outputName)
+  local name=outputName or p:match('[^/]+$'); local base,ext=name:match('^(.*)(%.[^%.]+)$'); base=base or name; ext=ext or ''
+  local dest=DOWNLOAD_DIR..'/'..name; local n=0
+  while hs.fs.attributes(dest) do n=n+1; dest=DOWNLOAD_DIR..'/'..base..'_'..n..ext end
+  local ok,err=os.rename(p,dest); if not ok then return fail(j,'Final move failed; media retained in '..j.dir..': '..tostring(err)) end
+  complete(j,dest)
+end
+-- Every stage has one owned task. Streaming completion waits for final callback,
+-- with a bounded drain fallback; authoritative paths are read from disk.
+local function run(j,path,args,onDone,onLine,timeout)
+  local exited,drained,finished,code,out,err=false,false,false,nil,'',''
+  local buffers={out='',err=''}; local errors={}; local drainTimer
+  j.lastActivity=hs.timer.secondsSinceEpoch(); j.timeout=timeout or STALL_SECONDS; j.stalled=false; j.stopRequested=nil; j.forceSent=false
+  j.grouped=path~=nil and hs.fs.attributes('/usr/bin/perl','mode')=='file' and path~='/bin/df'
+  if j.grouped then local wrapped={'-e',GROUP_WRAPPER,path}; for _,v in ipairs(args) do wrapped[#wrapped+1]=v end; path,args='/usr/bin/perl',wrapped end
+  local function feed(which,data)
+    if not data or data=='' then return end
+    local b=buffers[which]..data:gsub('\r','\n')
+    while true do local n=b:find('\n',1,true); if not n then break end
+      local line=b:sub(1,n-1); b=b:sub(n+1)
+      if which=='err' and line~='' then errors[#errors+1]=line; if #errors>30 then table.remove(errors,1) end end
+      if onLine and onLine(line)~=false then j.lastActivity=hs.timer.secondsSinceEpoch() end
+    end
+    buffers[which]=b:sub(-65536)
+    if not onLine then j.lastActivity=hs.timer.secondsSinceEpoch() end
+  end
+  local function finish()
+    if finished or not exited then return end; finished=true
+    if drainTimer then drainTimer:stop() end
+    if onLine then for _,b in pairs(buffers) do if b~='' then onLine(b) end end end
+    j.task=nil
+    if stopped then return end
+    if j.cancelled then removeJob(j); j.stage='cancelled'; j.reason='Cancelled; scratch retained for retry'; failed[j.id]=j; processQueue(); return end
+    onDone(code,out,(err or '')..'\n'..table.concat(errors,'\n')..'\n'..buffers.err)
+  end
+  local function exit(c,o,e)
+    code,out,err=c,o or '',e or ''; exited=true
+    if not onLine or drained then finish() else drainTimer=hs.timer.doAfter(1,finish) end
+  end
+  local function stream(t,o,e) if not finished then feed('out',o); feed('err',e); if not t then drained=true; if exited then finish() end end end; return true end
+  j.task=taskStart(path,args,exit,onLine and stream or nil)
+  if not j.task then finished=true; onDone(-1,'','Process launch failed') end
+end
+local function probe(j,p,cb)
+  if not exists(p) then return cb(nil) end
+  run(j,deps.ffprobe,{'-v','error','-show_entries','format=duration,format_name:stream=codec_type,codec_name,pix_fmt,duration','-of','json',p},function(c,o)
+    local data=c==0 and not j.stalled and decode(o); local info={}
+    if type(data)~='table' or type(data.streams)~='table' then return cb(nil) end
+    info.duration=tonumber(data.format and data.format.duration); info.container=data.format and data.format.format_name or ''
+    for _,s in ipairs(data.streams) do if s.codec_type=='video' and not info.video then info.video=s.codec_name; info.pix=s.pix_fmt elseif s.codec_type=='audio' and not info.audio then info.audio=s.codec_name end end
+    if not (j.audio and info.audio or not j.audio and info.video) then return cb(nil) end
+    cb(info)
+  end,nil,60)
+end
+local function convert(j)
+  j.stage='validating'; local p=j.path
+  probe(j,p,function(info)
+    if not info then return fail(j,'Media validation failed; source retained') end
+    local vok=info.video=='h264' and (info.pix=='yuv420p' or info.pix=='yuvj420p'); local aok=not info.audio or info.audio=='aac'
+    local mp4=p:lower():match('%.mp4$') and info.container:find('mp4',1,true)
+    if j.audio or j.profile=='Original' or (vok and aok and mp4) then return publish(j,p) end
+    local tmp=j.dir..'/converted.mp4'; j.stage='converting'; j.progress='Starting encoder'; local started=hs.timer.secondsSinceEpoch()
+    local function encode(hw)
+      os.remove(tmp); local args={'-y','-nostdin','-v','error','-progress','pipe:1','-stats_period','1','-i',p,'-map','0:v:0','-map','0:a?','-map_metadata','0','-map_chapters','0'}
+      local function add(...) for _,v in ipairs({...}) do args[#args+1]=v end end
+      if vok then add('-c:v','copy') elseif hw then add('-c:v','h264_videotoolbox','-q:v',tostring(VT_QUALITY),'-pix_fmt','yuv420p','-tag:v','avc1') else add('-c:v','libx264','-preset','fast','-crf',tostring(X264_CRF),'-pix_fmt','yuv420p') end
+      if aok then add('-c:a','copy') else add('-c:a','aac','-b:a','192k') end
+      add('-movflags','+faststart',tmp)
+      local speed=''; local elapsed=0; local previousElapsed=-1; started=hs.timer.secondsSinceEpoch()
+      run(j,deps.ffmpeg,args,function(c,_,e)
+        if c~=0 or j.stalled then log(e); if hw and not vok then return encode(false) end; os.remove(tmp); notify({icon='⚠',title='Conversion Failed',message='Keeping validated original',duration=5}); return publish(j,p) end
+        probe(j,tmp,function(v)
+          if not v or v.video~='h264' or (info.audio and v.audio~='aac') or (v.audio and v.audio~='aac') or (info.duration and (not v.duration or v.duration+2<info.duration)) then return fail(j,'Converted output failed validation; source retained') end
+          -- Keep source until the validated conversion has reached the final destination.
+          local name=p:match('[^/]+$'):gsub('%.[^%.]+$','')..'.mp4'
+          publish(j,tmp,name)
+        end)
+      end,function(line)
+        local k,v=line:match('^([^=]+)=(.*)$'); if k=='speed' then speed=v elseif k=='out_time_us' then elapsed=(tonumber(v) or 0)/1000000 end
+        if info.duration and info.duration>0 then local pct=math.min(100,elapsed/info.duration*100); local eta=elapsed>0 and math.max(0,(hs.timer.secondsSinceEpoch()-started)*(info.duration/elapsed-1)) or 0; j.progress=string.format('%.0f%% %s ETA %.0fs',pct,speed,eta) else j.progress=speed end
+        if elapsed>previousElapsed then previousElapsed=elapsed; return true end
+        return false
+      end,STALL_SECONDS)
+    end
+    encode(USE_HW_ENCODER and not vok)
+  end)
+end
+local function classify(e)
+  e=e:lower()
+  if e:find('no space left',1,true) or e:find('disk full',1,true) or e:find('permission denied',1,true) then return 'permanent' end
+  if e:find('429',1,true) or e:find('too many requests',1,true) then return 'rate' end
+  for _,s in ipairs({'login required','sign in','log in','authentication','cookies are required','use --cookies','private video','age-restricted','requires authentication','not logged in'}) do if e:find(s,1,true) then return 'auth' end end
+  for _,s in ipairs({'timed out','timeout','connection reset','temporary failure','network is unreachable','http error 5','unable to download webpage','connection refused'}) do if e:find(s,1,true) then return 'network' end end
+  return 'permanent'
+end
+local function retryLater(j,seconds)
+  active[j.id]=nil; j.stage='waiting'; j.progress='Retry in '..seconds..'s'; j.ready=os.time()+seconds; pushDownload(j); processQueue()
+end
+local function download(j)
+  j.stage='downloading'; j.progress='Starting'; j.lastPercent=nil; j.attempt=(j.attempt or 0)+1
+  local result=j.dir..'/result.jsonl'; local identity=j.dir..'/identity.jsonl'; os.remove(result); os.remove(identity)
+  local args={'--ignore-config','--no-playlist','--restrict-filenames','--continue','--part','--concurrent-fragments',tostring(FRAGMENTS),'--socket-timeout','20','--retries','5','--fragment-retries','5','--extractor-retries','3','--retry-sleep','http:exp=1:15','--retry-sleep','fragment:exp=1:10','--abort-on-unavailable-fragments','--no-quiet','--progress','--newline','--progress-delta','1','--progress-template','download:DLPPROG %(progress._percent_str)s %(progress._speed_str)s ETA %(progress._eta_str)s','--print-to-file','before_dl:%(.{extractor_key,id})j',identity,'--print-to-file','after_move:%(filepath)j',result,'--no-simulate','--ffmpeg-location',deps.ffmpeg:match('^(.*)/[^/]+$') or deps.ffmpeg,'--embed-metadata','-o',j.dir..'/%(title).150B_%(id)s.%(ext)s'}
+  local function add(...) for _,v in ipairs({...}) do args[#args+1]=v end end
+  if deps.deno then add('--js-runtimes','deno:'..deps.deno) elseif deps.node then add('--js-runtimes','node:'..deps.node) end
+  if j.cookies then add('--cookies-from-browser',COOKIE_BROWSER) end
+  if j.audio then add('-f','bestaudio/best','--extract-audio','--audio-format','mp3','--audio-quality','0')
+  elseif j.profile=='Original' then add('-f','bv*+ba/b','--embed-chapters')
   else
-      -- yt-dlp didn't report a usable path (or the file moved): don't point at a guess.
-      notify({
-          icon  = "✅",
-          title = "Download Complete",
-          message = "Saved to the Auto-dlp folder",
-          duration = 8,
-          buttons = {
-              { label = "Open Folder", fn = function() openPath(DOWNLOAD_DIR) end },
-          },
-      })
+    local cap=j.profile=='Fast' and '[height<=1080]' or ''
+    add('-f','bv[vcodec^=avc1]'..cap..'+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]'..cap..'/bv[vcodec^=avc1]'..cap..'+ba/b[vcodec^=avc1]'..cap..'/bv*'..cap..'+ba/b'..cap..'/bv*+ba/b','--merge-output-format','mp4','--embed-chapters')
   end
-end
-
-local function notifyFailed(url, audioOnly, reason)
-  local msg = shorten(url, 48)
-  if reason and reason ~= "" then msg = shorten(reason, 90) .. "\n" .. msg end
-  notify({
-      icon  = "❌",
-      title = "Download Failed",
-      message = msg,
-      duration = 12,
-      buttons = {
-          { label = "Retry", fn = function()
-              table.insert(queue, { url = url, audioOnly = audioOnly })
-              processQueue()
-          end },
-      },
-  })
-end
-
--- ── Dependency Check ──
-local function checkDependencies()
-  local missing = {}
-
-  local ytdlp_exists = hs.fs.attributes(YTDLP)
-  if not ytdlp_exists then
-      table.insert(missing, "yt-dlp (" .. YTDLP .. ")")
+  add('--',j.url)
+  local function identify()
+    if j.identity then return end
+    local raw=read(identity); local d=raw and decode(raw:match('[^\n]+'))
+    if type(d)=='table' and d.extractor_key and d.id then
+      j.identity=(j.audio and 'audio' or j.profile)..'|id|'..tostring(d.extractor_key):lower()..'|'..tostring(d.id)
+      if not j.manual and historyHit(j.identity) then j.duplicate=true; if j.task then signalTask(j,false) end
+      elseif identities[j.identity] and identities[j.identity]~=j then j.duplicate=true; if j.task then signalTask(j,false) end
+      else identities[j.identity]=j end
+    end
   end
-
-  local node_exists = hs.fs.attributes(NODE)
-  if not node_exists then
-      table.insert(missing, "node (" .. NODE .. ")")
-  end
-
-  if not hs.fs.attributes(FFMPEG) then
-      table.insert(missing, "ffmpeg (" .. FFMPEG .. ")")
-  end
-
-  if not hs.fs.attributes(FFPROBE) then
-      table.insert(missing, "ffprobe (" .. FFPROBE .. ")")
-  end
-
-  if #missing > 0 then
-      print("Auto-dlp initialization failed. Missing dependencies:")
-      for _, m in ipairs(missing) do print("  - " .. m) end
-
-      notify({
-          icon  = "⚠",
-          title = "Auto-dlp: Missing Dependencies",
-          message = "Install these to enable downloads: " .. table.concat(missing, ", "),
-          duration = 15,
-      })
-
-      return false
-  end
-
-  return true
-end
-
-if not checkDependencies() then
-  return true
-end
-
-menubar = hs.menubar.new()
-
-local ALLOWED_DOMAINS = {
-  "youtube.com", "youtu.be",
-  "instagram.com",
-  "facebook.com", "fb.watch",
-  "x.com", "twitter.com",
-  "tiktok.com",
-  "vimeo.com",
-  "pinterest.com",
-}
-
-os.execute('mkdir -p "' .. DOWNLOAD_DIR .. '"')
-os.execute('mkdir -p "' .. HOME .. '/Library/Application Support/Hammerspoon"')
--- Nothing can be mid-download at load time, so any leftover scratch dirs are stale.
-os.execute('rm -rf "' .. WORK_ROOT .. '"')
-os.execute('mkdir -p "' .. WORK_ROOT .. '"')
-
-local function activeCount()
-  local n = 0
-  for _, s in pairs(activeSlots) do if s then n = n + 1 end end
-  return n
-end
-
--- ── History ──
--- Entries are keyed "video|<url>" / "audio|<url>". Older history files stored the
--- bare URL; those are treated as video downloads when loaded.
-local function loadHistory()
-  local file = io.open(HISTORY_FILE, "r")
-  if not file then return end
-
-  local lines = {}
-  for line in file:lines() do table.insert(lines, line) end
-  file:close()
-
-  local start = math.max(1, #lines - MAX_HISTORY + 1)
-  for i = start, #lines do
-      local line = lines[i]
-      if line:match("^video|") or line:match("^audio|") then
-          history[line] = true
-      elseif line ~= "" then
-          history["video|" .. line] = true
+  run(j,deps['yt-dlp'],args,function(c,_,e)
+    identify()
+    if j.duplicate then
+      -- The first job owns this media identity. Preserve scratch after early termination.
+      removeJob(j); return processQueue()
+    end
+    if c~=0 or j.stalled then
+      local kind=j.stalled and 'network' or classify(e)
+      if kind=='auth' and j.cookies and not j.authTried then
+        cookieHosts[j.host]=nil; saveState(); j.cookies=false; j.authTried=true; return retryLater(j,0)
       end
-  end
-
-  if #lines > MAX_HISTORY then
-      local out = io.open(HISTORY_FILE, "w")
-      if out then
-          for i = start, #lines do out:write(lines[i] .. "\n") end
-          out:close()
-      end
-  end
+      if kind=='auth' and not j.cookies and not j.authTried then j.cookies=true; j.authTried=true; return retryLater(j,0) end
+      if kind=='rate' then hostCooldown[j.host]=os.time()+60 end
+      if (kind=='network' or kind=='rate') and j.attempt<MAX_ATTEMPTS then return retryLater(j,kind=='rate' and 60 or 2^j.attempt) end
+      return fail(j,j.stalled and 'Download stalled' or e)
+    end
+    local raw=read(result); local paths={}; if raw then for line in raw:gmatch('[^\n]+') do local p=decode(line); if type(p)=='string' and p:sub(1,#j.dir+1)==j.dir..'/' and exists(p) then paths[#paths+1]=p end end end
+    if #paths~=1 then return fail(j,'Expected one completed media file; scratch files retained') end
+    if j.cookies and j.authTried then cookieHosts[j.host]=os.time()+COOKIE_TTL; saveState() end
+    j.path=paths[1]; active[j.id]=nil; j.stage='postqueue'; j.progress=''; pushPost(j); processQueue()
+  end,function(line)
+    identify()
+    local progress=line:match('^DLPPROG%s+(.+)')
+    if progress then
+      local pct=progress:match('([%d.]+)%%'); local old=j.lastPercent; j.lastPercent=pct; j.progress=progress
+      j.timeout=STALL_SECONDS
+      return not pct or pct~=old
+    end
+    if line:match('^%[Merger%]') or line:match('^%[ExtractAudio%]') or line:match('^%[Metadata%]') or line:match('^%[Fixup') then j.timeout=MERGE_SECONDS; j.progress='yt-dlp post-processing' end
+    return line~=''
+  end,STALL_SECONDS)
 end
-
-local function saveHistory(key)
-  local file = io.open(HISTORY_FILE, "a")
-  if file then file:write(key .. "\n"); file:close() end
-  history[key] = true
+local function freeDisk(j,cb)
+  run(j,'/bin/df',{'-Pk',DOWNLOAD_DIR},function(c,o)
+    local avail=o:match('\n[^\n]+%s+(%d+)%s+%d+%%[^\n]*')
+    if c~=0 or not tonumber(avail) then return cb(false,'Cannot determine available disk space') end
+    cb(tonumber(avail)>=MIN_FREE_KB,'Less than 1 GiB free disk space')
+  end,nil,30)
 end
-
--- ── Cleanup ──
-local function cleanupTempFiles()
-  os.execute('find "' .. DOWNLOAD_DIR
-      .. '" \\( -name "*.part" -o -name "*.ytdl" -o -name "*.h264tmp.mp4" \\) -mtime +1 -delete')
-  os.execute('find "' .. WORK_ROOT
-      .. '" -mindepth 1 -maxdepth 1 -type d -mtime +1 -exec rm -rf {} +')
-end
-
--- ── yt-dlp args builder ──
--- Output protocol (parsed in the stream callback):
---   DLPPROG <percent> <speed>   progress lines (also act as the inactivity heartbeat)
---   DLPFILE:<path>              final file path, printed once after the move
--- Files are written into a private per-download work dir and only moved into
--- DOWNLOAD_DIR once fully finished (including any H.264 conversion). Name pattern is
--- <title>_<id, max 15 chars>.<ext>, so two posts by one account never share a name.
--- Cookies are only passed when useCookies is true (the retry attempt).
-local function buildArgs(url, audioOnly, outDir, useCookies)
-  local outTemplate = outDir .. "/%(title)s_%(id).15s.%(ext)s"
-  local args = {
-      "--js-runtimes",          "node:" .. NODE,
-      "--ffmpeg-location",      FFMPEG_DIR,
-      "--restrict-filenames",
-      "--no-playlist",
-      "--concurrent-fragments", tostring(CONCURRENT_FRAGS),
-      "--embed-metadata",
-      "--progress", "--newline",
-      "--progress-template",    "download:DLPPROG %(progress._percent_str)s %(progress._speed_str)s",
-      "--print",                "after_move:DLPFILE:%(filepath)s",
-      "-o",                     outTemplate,
-  }
-
-  if useCookies then
-      table.insert(args, "--cookies-from-browser")
-      table.insert(args, COOKIE_BROWSER)
+local scheduling=false
+processQueue=function()
+  if stopped or scheduling then return end; scheduling=true
+  local dl,post,hosts=0,0,{}
+  for _,j in pairs(active) do if j.worker=='download' then dl=dl+1; hosts[j.host]=(hosts[j.host] or 0)+1 else post=post+1 end end
+  while not maintenance and post<MAX_CONVERSIONS and pHead<=pTail do
+    local j=postqueue[pHead]; postqueue[pHead]=nil; pHead=pHead+1
+    if j and not j.cancelled then post=post+1; j.worker='post'; active[j.id]=j; j.stage='disk check'; freeDisk(j,function(ok,e) if ok then convert(j) else fail(j,e) end end) end
   end
-
-  if audioOnly then
-      local extra = {
-          "-f", "bestaudio/best",
-          "--extract-audio",
-          "--audio-format", "mp3",
-          "--audio-quality", "0",
-          "--embed-thumbnail",
-          "--convert-thumbnails", "jpg",
-      }
-      for _, v in ipairs(extra) do table.insert(args, v) end
-  else
-      local fmt = PREFER_SOURCE_H264
-          and "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[vcodec^=avc1]+ba/bv*+ba/b"
-          or  "bv*+ba/b"
-      local extra = {
-          "-f", fmt,
-          "--merge-output-format", "mp4",
-          "--embed-chapters",
-      }
-      for _, v in ipairs(extra) do table.insert(args, v) end
+  if pHead>pTail then postqueue={}; pHead,pTail=1,0 end
+  local i=qHead
+  while not maintenance and dl<MAX_DOWNLOADS and i<=qTail do
+    local j=queue[i]
+    if not j or j.cancelled then queue[i]=nil
+    elseif (j.ready or 0)<=os.time() and (hostCooldown[j.host] or 0)<=os.time() and (hosts[j.host] or 0)<MAX_PER_HOST then
+      queue[i]=nil; dl=dl+1; hosts[j.host]=(hosts[j.host] or 0)+1; j.worker='download'; active[j.id]=j; j.stage='disk check'
+      freeDisk(j,function(ok,e) if ok then download(j) else fail(j,e) end end)
+    end
+    i=i+1
   end
-
-  table.insert(args, url)
-  return args
+  while qHead<=qTail and not queue[qHead] do qHead=qHead+1 end
+  if qHead>qTail then queue={}; qHead,qTail=1,0 end
+  scheduling=false; updateMenu()
 end
-
--- ── Domain allow-list ──
--- Matches on the URL's host (exact or subdomain), not on a substring of the whole URL.
-local function isAllowed(url)
-  local host = url:lower():match("^https?://([^/%?#:]+)")
-  if not host then return false end
-  for _, d in ipairs(ALLOWED_DOMAINS) do
-      if host == d or host:sub(-(#d + 1)) == "." .. d then return true end
+enqueue=function(url,a,manual,p,old)
+  if stopped or not host(url) then return false end
+  p=p or profile; local k=keyFor(url,a,p)
+  if jobs[k] or (not manual and historyHit(k)) then return false end
+  if not deps['yt-dlp'] or not deps.ffmpeg or not deps.ffprobe then notify({icon='⚠',title='Missing dependencies',message='Install yt-dlp, ffmpeg and ffprobe'}); return false end
+  seq=seq+1
+  local j={dir=old and old.dir or WORK_ROOT..'/'..hs.host.uuid(),url=url,audio=a,profile=p,key=k,host=hostKey(url),id=seq,manual=manual,attempt=0,authTried=false,ready=0,stage='queued'}
+  j.cookies=(tonumber(cookieHosts[j.host]) or 0)>os.time()
+  if not mkdir(j.dir) then notify({icon='⚠',title='Cannot create work folder',message='Check Downloads folder permissions'}); return false end
+  jobs[k]=j
+  if old and exists(old.path) then j.path=old.path; j.identity=old.identity; j.stage='postqueue'; pushPost(j) else pushDownload(j) end
+  notify({tag='queued',icon=a and '♪' or '▶',title='Download queued',message=(domain(url) or host(url))..' • '..(a and 'Audio' or p),duration=3,buttons={{label='Cancel',fn=function() cancelSlot(j) end}}})
+  processQueue(); return true
+end
+cancelSlot=function(j)
+  if not j or jobs[j.key]~=j or j.cancelled then return end; j.cancelled=true; j.stage='cancelling'
+  if j.task then signalTask(j,false) else removeJob(j); if j.path or j.attempt>0 then j.stage='cancelled'; j.reason='Cancelled; scratch retained'; failed[j.id]=j else cleanup(j) end end
+  processQueue()
+end
+local function cancelAll()
+  local list={}; for _,j in pairs(jobs) do list[#list+1]=j end
+  queue={}; postqueue={}; qHead,qTail,pHead,pTail=1,0,1,0
+  for _,j in ipairs(list) do cancelSlot(j) end
+  notifyQueue={}; if currentNotif then dismissNotification(true) end
+  if not stopped then notify({icon='⛔',title='Cancelled',message='Stopping active downloads',duration=3}) end
+end
+local function escapeHTML(v)
+  return tostring(v or ''):gsub('&','&amp;'):gsub('<','&lt;'):gsub('>','&gt;'):gsub('"','&quot;'):gsub("'",'&#39;')
+end
+local PANEL_HEAD = [[<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body{margin:0;background:#222326;color:#f5f5f7;font:13px -apple-system,BlinkMacSystemFont,sans-serif}body{padding:16px}h1{font-size:15px;margin:0 0 12px;font-weight:650}button{border:0;border-radius:7px;padding:7px 14px;background:#393a3e;color:#fff;font:inherit;cursor:pointer}button.primary{background:#3478f6}.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:8px 4px;border-bottom:1px solid #393a3e}th{color:#999;font-weight:500}.muted{color:#a1a1a6;font-size:11px}.ok{color:#78d69a}.warn{color:#f5bd65}.close{float:right;padding:1px 7px;background:transparent;color:#aaa;font-size:17px}.status{margin-top:12px;line-height:1.4}</style></head><body>]]
+local dependencyTask, dependencyAction
+local function olderVersion(a,b)
+  if not a or not b or not a:match('^%d+[%.%d]*$') or not b:match('^%d+[%.%d]*$') then return false end
+  local x,y={},{}
+  for v in a:gmatch('%d+') do x[#x+1]=tonumber(v) end
+  for v in b:gmatch('%d+') do y[#y+1]=tonumber(v) end
+  for i=1,math.max(#x,#y) do
+    local u,v=x[i] or 0,y[i] or 0
+    if u~=v then return u<v end
   end
   return false
 end
-
--- ── Cookie fallback helpers ──
--- Site key used to remember which sites needed cookies: the matching allow-list
--- domain (so www.instagram.com and instagram.com share one entry), else the host.
-local function domainKey(url)
-  local host = url:lower():match("^https?://([^/%?#:]+)")
-  if not host then return url end
-  for _, d in ipairs(ALLOWED_DOMAINS) do
-      if host == d or host:sub(-(#d + 1)) == "." .. d then return d end
+local function health()
+  discoverAll()
+  local names={'yt-dlp','ffmpeg','ffprobe','node','deno','brew'}
+  local current, latest={}, {}
+  local panel, actionError
+  local function actionFor(n)
+    if not deps[n] then return 'Install' end
+    if olderVersion(current[n],latest[n]) then return 'Update' end
   end
-  return host
-end
-
--- Errors that cookies can't possibly fix; retrying with them would just fail twice.
-local NO_COOKIE_RETRY = {
-  "unsupported url",
-  "getaddrinfo",
-  "network is unreachable",
-  "name or service not known",
-  "temporary failure in name resolution",
-  "no address associated",
-}
-
-local function shouldRetryWithCookies(err)
-  if not err or err == "" then return true end
-  local e = err:lower()
-  for _, p in ipairs(NO_COOKIE_RETRY) do
-      if e:find(p, 1, true) then return false end
+  local function render(note)
+    local rows={}
+    for _,n in ipairs(names) do
+      local v=current[n] or (deps[n] and 'Checking...' or 'Missing')
+      local l=latest[n] or '—'
+      local action=actionFor(n)
+      local cls=l==v and 'ok' or (action and 'warn' or '')
+      local pkg=n=='ffprobe' and 'ffmpeg' or n
+      local control=''
+      if action then
+        local busy=dependencyAction==pkg
+        local label=busy and 'Working…' or action
+        control='<button class="primary mini" data-name="'..n..'" '..(maintenance and 'disabled' or '')..'>'..label..'</button>'
+      elseif l==v then control='<span class="ok">✓</span>' else control='<span class="muted">—</span>' end
+      rows[#rows+1]='<tr><td>'..escapeHTML(n)..'</td><td>'..escapeHTML(v)..'</td><td class="'..cls..'"><div class="latest-cell"><span>'..escapeHTML(l)..'</span><span class="dep-action">'..control..'</span></div></td></tr>'
+    end
+    return PANEL_HEAD..'<style>.mini{padding:5px 9px;font-size:11px;white-space:nowrap}.mini:disabled{opacity:.5;cursor:default}.latest-cell{display:flex;align-items:center;justify-content:space-between;gap:8px}.dep-action{display:inline-flex;justify-content:center;align-items:center;min-width:62px}.mini{min-width:62px}</style><button class="close" onclick="closePanel()">×</button><h1>Dependencies</h1><table><tr><th>Package</th><th>Current</th><th>Latest</th></tr>'..table.concat(rows)..'</table><div class="status muted">'..escapeHTML(note)..'</div><script>function closePanel(){window.webkit.messageHandlers.autoDlp.postMessage({action:"cancel"})}document.querySelectorAll("button[data-name]").forEach(b=>b.onclick=()=>{document.querySelectorAll("button[data-name]").forEach(x=>x.disabled=true);window.webkit.messageHandlers.autoDlp.postMessage({action:"package",name:b.dataset.name})});document.addEventListener("keydown",e=>{if(e.key==="Escape")closePanel()})</script></body></html>'
   end
-  return true
-end
-
--- ── Work dir / final-name helpers ──
-local pendingCleanups = {}   -- keeps delayed-cleanup timers referenced until they fire
-
-local function cleanupWork(slot)
-  local dir = slot.workDir
-  slot.workDir = nil
-  -- Only ever delete inside our own scratch root.
-  if dir and dir:sub(1, #WORK_ROOT + 1) == WORK_ROOT .. "/" then
-      hs.task.new("/bin/rm", function() end, { "-rf", dir }):start()
-  end
-end
-
--- Used after kill/cancel: give the killed process a moment to exit before deleting its dir.
-local function scheduleWorkCleanup(slot, delay)
-  local t
-  t = hs.timer.doAfter(delay, function()
-      pendingCleanups[t] = nil
-      cleanupWork(slot)
-  end)
-  pendingCleanups[t] = true
-end
-
--- Largest regular file in the work dir that isn't a known temp artifact.
--- Only a fallback for when yt-dlp doesn't report DLPFILE.
-local function findOutputFile(dir)
-  if not dir then return nil end
-  local best, bestSize = nil, -1
-  local ok, iter, state = pcall(hs.fs.dir, dir)
-  if not ok or not iter then return nil end
-  for name in iter, state do
-      if name:sub(1, 1) ~= "."
-          and not name:match("%.part$") and not name:match("%.ytdl$")
-          and not name:match("%.h264tmp%.mp4$") then
-          local attr = hs.fs.attributes(dir .. "/" .. name)
-          if attr and attr.mode == "file" and attr.size > bestSize then
-              best, bestSize = dir .. "/" .. name, attr.size
-          end
-      end
-  end
-  return best
-end
-
--- First free name in DOWNLOAD_DIR: name.ext, then name_01.ext, name_02.ext, ...
-local function uniqueDest(name)
-  local base, ext = name:match("^(.*)(%.[^./]+)$")
-  if not base then base, ext = name, "" end
-
-  local dest = DOWNLOAD_DIR .. "/" .. name
-  local n = 0
-  while hs.fs.attributes(dest) do
-      n = n + 1
-      if n > 999 then
-          dest = string.format("%s/%s_%d%s", DOWNLOAD_DIR, base, os.time(), ext)
-          break
-      end
-      dest = string.format("%s/%s_%02d%s", DOWNLOAD_DIR, base, n, ext)
-  end
-  return dest
-end
-
--- Move a finished file out of its work dir into DOWNLOAD_DIR without ever overwriting.
--- The check and the rename run back-to-back on the main thread, so two downloads
--- finishing together can't pick the same name.
-local function moveToFinal(path)
-  local name = path:match("([^/]+)$")
-  if not name then return nil, "bad path" end
-  local dest = uniqueDest(name)
-  local ok, err = os.rename(path, dest)
-  if not ok then return nil, err end
-  return dest
-end
-
--- ── Slot helpers ──
--- Stop a slot's current process + watchdog and release its key. Callers decide
--- whether to notify / advance the queue.
-local function killSlot(slot)
-  slot.cancelled = true
-  scheduleWorkCleanup(slot, 2)
-  if slot.watchdog then slot.watchdog:stop(); slot.watchdog = nil end
-  if slot.task then pcall(function() slot.task:terminate() end) end
-  if activeSlots[slot.key] == slot then activeSlots[slot.key] = nil end
-end
-
--- Inactivity watchdog: re-armed whenever yt-dlp produces output, so slow-but-moving
--- downloads are never killed; only ones that go silent for INACTIVITY_TIMEOUT seconds.
--- Stalls are NOT retried with cookies: a silent download isn't an auth problem.
-local function onStall(slot)
-  if slot.cancelled then return end
-  killSlot(slot)
-  notifyFailed(slot.url, slot.audioOnly, "Stalled: no activity for " .. INACTIVITY_TIMEOUT .. "s")
-  processQueue()
-end
-
-local function armWatchdog(slot)
-  if slot.watchdog then slot.watchdog:stop() end
-  slot.lastArm  = hs.timer.secondsSinceEpoch()
-  slot.watchdog = hs.timer.doAfter(INACTIVITY_TIMEOUT, function() onStall(slot) end)
-end
-
--- ── Output parsing ──
-local function consumeLine(slot, line)
-  line = line:match("^%s*(.-)%s*$")
-  if line == "" then return end
-
-  local prog = line:match("^DLPPROG%s+(.+)$")
-  if prog then
-      slot.progress = (prog:gsub("%s+", " "))
+  local function refresh(note) if not stopped and dialogWebview==panel then panel:html(render(dependencyAction and ('Working on '..dependencyAction..'…') or actionError or note)) end end
+  local function handle(data)
+    if data.action=='cancel' then closePopup(); return end
+    if data.action~='package' then return end
+    local n=data.name
+    local allowed={['yt-dlp']=true,ffmpeg=true,ffprobe=true,node=true,deno=true,brew=true}
+    if not allowed[n] or not actionFor(n) then return end
+    if maintenance or next(active) then refresh('Finish active downloads before changing dependencies.'); return end
+    if not deps.brew then
+      openPath('https://brew.sh/')
+      refresh('Install Homebrew using its official instructions, then reopen this panel.')
       return
+    end
+    local pkg=n=='ffprobe' and 'ffmpeg' or n
+    local args
+    if pkg=='brew' then args={'update'}
+    elseif not deps[pkg] then args={'install',pkg}
+    elseif n=='ffprobe' and not deps.ffprobe then args={'reinstall','ffmpeg'}
+    else args={'upgrade',pkg} end
+    maintenance=true; dependencyAction=pkg
+    refresh('Working…')
+    local function done(c,_,e)
+      dependencyTask=nil; dependencyAction=nil; maintenance=false; discoverAll()
+      if stopped then return end
+      if c~=0 then log(e); actionError='Action failed. Check Hammerspoon Console for details.'; refresh(actionError); notify({title='Dependency action failed',message=shorten(redact(e),120)})
+      elseif dialogWebview==panel then health()
+      else notify({title='Dependency action complete',message=pkg}) end
+      processQueue()
+    end
+    dependencyTask=taskStart(deps.brew,args,done)
+    if not dependencyTask then done(-1,'','Could not start Homebrew') end
   end
-
-  local fp = line:match("^DLPFILE:(.+)$")
-  if fp then slot.filePath = fp; return end
-
-  table.insert(slot.log, line)
-  if #slot.log > 200 then table.remove(slot.log, 1) end
-
-  local err = line:match("^ERROR:%s*(.+)$")
-  if err then slot.lastError = err end
-end
-
-local function makeStreamCallback(slot)
-  return function(_, out, err)
-      for which, data in pairs({ out = out, err = err }) do
-          if data and data ~= "" then
-              local rest = slot.partial[which] .. (data:gsub("\r", "\n"))
-              while true do
-                  local nl = rest:find("\n", 1, true)
-                  if not nl then break end
-                  consumeLine(slot, rest:sub(1, nl - 1))
-                  rest = rest:sub(nl + 1)
-              end
-              slot.partial[which] = rest
-          end
-      end
-
-      -- Heartbeat (throttled so we don't churn timers on every progress line).
-      if not slot.cancelled and slot.watchdog
-          and hs.timer.secondsSinceEpoch() - (slot.lastArm or 0) > 2 then
-          armWatchdog(slot)
-      end
-      return true
+  panel=openPopup(405,345,render('Checking versions…'),handle)
+  if not panel then return end
+  -- Keep tasks and timers alive until completion; every request has a deadline.
+  local pending=0
+  local launching=true
+  local failures=0
+  local function status()
+    if launching or pending>0 then
+      if not launching then refresh('Checking versions ('..pending..' remaining)…') end
+    elseif failures>0 then
+      refresh('Check complete. — = unavailable or not verified.')
+    else
+      refresh('Check complete. Latest = upstream formula/release version.')
+    end
   end
-end
-
--- Turn the last yt-dlp "ERROR:" line into something short enough for a notification.
-local function cleanError(raw)
-  if not raw or raw == "" then return nil end
-  local msg = raw
-  msg = msg:gsub("^%[[^%]]+%]%s+[^%s:]+:%s*", "")   -- "[youtube] ID: " prefix
-  msg = msg:gsub("%s*;%s*please report.*$", "")
-  msg = msg:gsub("%s*Confirm you are on the latest version.*$", "")
-  msg = msg:gsub("%s+", " ")
-  return shorten(msg, 110)
-end
-
--- ── H.264 conversion ──
-local function probeStreams(path, cb)
-  hs.task.new(FFPROBE, function(code, out)
-      local info = {}
-      if code == 0 then
-          local ok, data = pcall(hs.json.decode, out)
-          if ok and type(data) == "table" and type(data.streams) == "table" then
-              for _, s in ipairs(data.streams) do
-                  if s.codec_type == "video" and not info.video then
-                      info.video = s.codec_name
-                      info.pix   = s.pix_fmt
-                  elseif s.codec_type == "audio" and not info.audio then
-                      info.audio = s.codec_name
-                  end
-              end
-          end
-      end
-      cb(info)
-  end, {
-      "-v", "error",
-      "-show_entries", "stream=codec_name,codec_type,pix_fmt",
-      "-of", "json",
-      path,
-  }):start()
-end
-
--- Re-encodes only what's needed: video is copied if it's already 8-bit H.264,
--- audio is copied if it's already AAC. Keeps the original on any failure.
-local function ensureH264(slot, filePath, done)
-  probeStreams(filePath, function(info)
-      if slot.cancelled then return end
-
-      local v, a = info.video, info.audio
-      if not v then return done(filePath) end
-
-      local pixOk   = (info.pix == nil) or info.pix == "yuv420p" or info.pix == "yuvj420p"
-      local videoOk = (v == "h264") and pixOk
-      local audioOk = (a == nil) or (a == "aac")
-      if videoOk and audioOk then return done(filePath) end
-
-      local base  = filePath:gsub("%.[^./]+$", "")
-      local final = base .. ".mp4"
-      local tmp   = base .. ".h264tmp.mp4"
-
-      slot.stage = "convert"
-      updateMenu()
-
-      local function encode(useHW)
-          local args = { "-y", "-v", "error", "-i", filePath,
-                         "-map", "0:v:0", "-map", "0:a?",
-                         "-map_metadata", "0", "-map_chapters", "0" }
-
-          if videoOk then
-              for _, x in ipairs({ "-c:v", "copy" }) do table.insert(args, x) end
-          elseif useHW then
-              for _, x in ipairs({ "-c:v", "h264_videotoolbox", "-q:v", tostring(VT_QUALITY),
-                                   "-pix_fmt", "yuv420p", "-tag:v", "avc1" }) do table.insert(args, x) end
-          else
-              for _, x in ipairs({ "-c:v", "libx264", "-crf", tostring(X264_CRF), "-preset", "fast",
-                                   "-pix_fmt", "yuv420p" }) do table.insert(args, x) end
-          end
-
-          if audioOk then
-              for _, x in ipairs({ "-c:a", "copy" }) do table.insert(args, x) end
-          else
-              for _, x in ipairs({ "-c:a", "aac", "-b:a", "192k" }) do table.insert(args, x) end
-          end
-
-          for _, x in ipairs({ "-movflags", "+faststart", tmp }) do table.insert(args, x) end
-
-          if not (not videoOk and not useHW and USE_HW_ENCODER) then
-              -- (skip the toast on the software retry after a hardware failure)
-              notify({
-                  icon = "🔄", title = "Converting",
-                  message = v .. (a and ("/" .. a) or "") .. " → h264/aac",
-                  duration = 4,
-              })
-          end
-
-          local task = hs.task.new(FFMPEG, function(code, _, stderr)
-              if slot.cancelled then
-                  os.remove(tmp)
-                  return
-              end
-
-              if code == 0 then
-                  os.rename(tmp, final)
-                  if final ~= filePath then os.remove(filePath) end
-                  return done(final)
-              end
-
-              os.remove(tmp)
-              if not videoOk and useHW then
-                  print("Auto-dlp: videotoolbox failed, retrying with libx264")
-                  if stderr and stderr ~= "" then print(stderr) end
-                  return encode(false)
-              end
-
-              if stderr and stderr ~= "" then print(stderr) end
-              notify({ icon = "⚠", title = "Conversion Failed",
-                       message = "Kept original (" .. v .. ")", duration = 5 })
-              done(filePath)
-          end, args)
-
-          -- Register on the slot so Cancel / Stop All kill ffmpeg too.
-          slot.task = task
-          task:start()
-      end
-
-      encode((not videoOk) and USE_HW_ENCODER)
-  end)
-end
-
--- ── Pending batch / cancellation helpers ──
-local function startPendingBatch()
-  if pendingTimer then pendingTimer:stop(); pendingTimer = nil end
-  if not pendingBatch then return end
-
-  local batchAudioOnly = (pendingBatchMode == "audio")
-  for _, url in ipairs(pendingBatch) do
-      table.insert(queue, { url = url, audioOnly = batchAudioOnly })
+  local function check(path,args,seconds,accept)
+    pending=pending+1
+    local task,timer,finished
+    local function finish(c,o,e)
+      if finished then return end
+      finished=true
+      if timer then timer:stop(); timer=nil end
+      task=nil
+      local ok,valid=pcall(accept,c,o or '',e or '')
+      if not ok or not valid then failures=failures+1 end
+      pending=pending-1
+      status()
+    end
+    task=taskStart(path,args,finish)
+    if not task then finish(-1,'','Launch failed'); return end
+    timer=hs.timer.doAfter(seconds,function()
+      local t=task
+      finish(-1,'','Timed out')
+      if t then pcall(function() t:terminate() end) end
+    end)
   end
-
-  pendingBatch     = nil
-  pendingBatchMode = nil
-  pendingDeadline  = nil
-  dismissTagged("detected")
-  processQueue()
+  for _,n in ipairs(names) do
+    if not deps[n] then current[n]='Missing'
+    else
+      check(deps[n],{(n=='ffmpeg' or n=='ffprobe') and '-version' or '--version'},5,function(c,o)
+        local line=o:match('^[^\r\n]+') or ''
+        local v=c==0 and line:match('%d+[%d%.]+[%w%.%-]*')
+        current[n]=v or (c==0 and 'Unknown' or 'Unavailable')
+        return v~=nil
+      end)
+    end
+  end
+  -- Query lightweight public formula metadata directly instead of waiting for
+  -- brew info --installed, which may enumerate the entire local installation.
+  local curl='/usr/bin/curl'
+  for _,n in ipairs({'yt-dlp','ffmpeg','node','deno'}) do
+    do
+      check(curl,{'-fsSL','--connect-timeout','3','--max-time','8','https://formulae.brew.sh/api/formula/'..n..'.json'},10,function(c,o)
+        local data=c==0 and decode(o)
+        local v=type(data)=='table' and type(data.versions)=='table' and data.versions.stable
+        if type(v)~='string' then return false end
+        latest[n]=v
+        if n=='ffmpeg' then latest.ffprobe=v end
+        return true
+      end)
+    end
+  end
+  do
+    check(curl,{'-fsSL','--connect-timeout','3','--max-time','8','https://api.github.com/repos/Homebrew/brew/releases/latest'},10,function(c,o)
+      local data=c==0 and decode(o)
+      local v=type(data)=='table' and data.tag_name
+      if type(v)~='string' then return false end
+      latest.brew=v:gsub('^v',''); return true
+    end)
+  end
+  launching=false; status()
 end
-
-local function cancelPending()
-  if pendingTimer then pendingTimer:stop(); pendingTimer = nil end
-  pendingBatch     = nil
-  pendingBatchMode = nil
-  pendingDeadline  = nil
-  updateMenu()
+local function upgrade()
+  if maintenance or next(active) then notify({title='Update unavailable',message='Wait until active jobs finish'}); return end
+  if not deps.brew then notify({title='Homebrew missing',message='Update dependencies manually'}); return end
+  if hs.dialog.blockAlert('Update dependencies?','Runs brew upgrade for installed download dependencies.','Update','Cancel')~='Update' then return end
+  maintenance=true; local args={'upgrade','yt-dlp','ffmpeg'}; if deps.node then args[#args+1]='node' end; if deps.deno then args[#args+1]='deno' end
+  local t=taskStart(deps.brew,args,function(c,_,e) maintenance=false; discoverAll(); notify({title=c==0 and 'Update complete' or 'Update failed',message=c==0 and 'Dependencies refreshed' or shorten(redact(e),120)}); processQueue() end)
+  if not t then maintenance=false; processQueue() end
 end
-
-cancelSlot = function(key)
-  local slot = activeSlots[key]
-  if not slot then return end
-
-  killSlot(slot)
-  updateMenu()
-  notify({
-      icon  = "⛔",
-      title = "Download Cancelled",
-      message = slot.url,
-      duration = 3,
-  })
-  processQueue()
-end
-
-local function cancelAll()
-  if pendingTimer then pendingTimer:stop(); pendingTimer = nil end
-  pendingBatch     = nil
-  pendingBatchMode = nil
-  pendingDeadline  = nil
-  queue            = {}
-
-  local slots = {}
-  for _, slot in pairs(activeSlots) do table.insert(slots, slot) end
-  for _, slot in ipairs(slots) do killSlot(slot) end
-
-  -- Drop anything already queued and replace it with a single confirmation.
-  notifyQueue = {}
-  updateMenu()
-  notify({
-      icon  = "⛔",
-      title = "Cancelled",
-      message = "All pending and active downloads stopped",
-      duration = 3,
-  })
-end
-
 -- ── Manual URL (bypasses the allow-list, uses a chosen mode) ──
 -- A custom webview dialog rather than hs.dialog.textPrompt: the native prompt
 -- uses a single-line NSTextField which scrolls to the caret on paste, so long
@@ -970,14 +798,14 @@ local URL_DIALOG_HTML = [[
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body {
-    margin: 0; padding: 16px 18px;
+    margin: 0; padding: 14px 16px;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     background: #1e1e1e; color: #fff; overflow: hidden;
   }
   h1 { font-size: 14px; font-weight: 600; margin: 0 0 3px; }
   .sub { font-size: 11px; color: #9a9a9a; margin: 0 0 10px; }
   textarea {
-    width: 100%; height: 62px; resize: none; display: block;
+    width: 100%; height: 54px; resize: none; display: block;
     white-space: pre-wrap; word-break: break-all; overflow-wrap: anywhere;
     background: #2a2a2a; color: #fff;
     border: 1px solid #3a3a3a; border-radius: 8px;
@@ -988,18 +816,9 @@ local URL_DIALOG_HTML = [[
   textarea:focus { border-color: #3a6df0; }
   textarea::placeholder { color: #666; }
   .err { height: 14px; margin: 4px 2px 0; font-size: 11px; color: #ff6b6b; }
-  .modes { display: flex; margin: 8px 0 14px; }
-  .mode {
-    flex: 1; padding: 7px 0; text-align: center; font-size: 12.5px;
-    background: #2a2a2a; color: #cfcfcf; cursor: default;
-    border: 1px solid #3a3a3a; user-select: none; -webkit-user-select: none;
-  }
-  .mode:first-child { border-radius: 8px 0 0 8px; }
-  .mode:last-child  { border-radius: 0 8px 8px 0; border-left: none; }
-  .mode.active { background: #3a6df0; border-color: #3a6df0; color: #fff; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; }
   button {
-    padding: 7px 18px; border-radius: 8px; font-size: 12.5px;
+    flex: 1; padding: 8px 12px; border-radius: 8px; font-size: 12.5px;
     border: 1px solid #3a3a3a; background: #2a2a2a; color: #fff;
     cursor: default; outline: none;
   }
@@ -1008,26 +827,19 @@ local URL_DIALOG_HTML = [[
 </head>
 <body>
   <h1>Download from URL</h1>
-  <p class="sub">Paste any media URL &mdash; the allow-list is bypassed.</p>
+  <p class="sub">Paste a media link.</p>
   <textarea id="url" spellcheck="false" placeholder="https://..."></textarea>
   <div class="err" id="err"></div>
-  <div class="modes">
-    <div class="mode" id="mVideo">Video</div>
-    <div class="mode" id="mAudio">Audio</div>
-  </div>
   <div class="actions">
     <button id="cancel">Cancel</button>
-    <button id="download" class="primary">Download</button>
+    <button id="audio" class="primary">Audio</button>
+    <button id="video" class="primary">Video</button>
   </div>
 <script>
-  var selected = "video";
   var ERR = document.getElementById("err");
-  function setMode(m) {
-    selected = m;
-    document.getElementById("mVideo").classList.toggle("active", m === "video");
-    document.getElementById("mAudio").classList.toggle("active", m === "audio");
-  }
-  function post(action) {
+  var submitted = false;
+  function post(action, selected) {
+    if (submitted) return;
     var url = document.getElementById("url").value.trim();
     if (action === "download" && !/^https?:\/\/\S+$/i.test(url)) {
       ERR.textContent = "Please enter a valid http(s) link.";
@@ -1036,21 +848,21 @@ local URL_DIALOG_HTML = [[
     var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.autoDlp;
     if (!h) { ERR.textContent = "Hammerspoon bridge unavailable - reload the config."; return; }
     try {
+      submitted = true;
       h.postMessage({ action: action, url: url, mode: selected });
     } catch (e) {
+      submitted = false;
       ERR.textContent = "postMessage failed: " + (e && e.message ? e.message : e);
     }
   }
-  document.getElementById("mVideo").onclick   = function() { setMode("video"); };
-  document.getElementById("mAudio").onclick   = function() { setMode("audio"); };
-  document.getElementById("cancel").onclick   = function() { post("cancel"); };
-  document.getElementById("download").onclick = function() { post("download"); };
+  document.getElementById("cancel").onclick = function() { post("cancel"); };
+  document.getElementById("audio").onclick = function() { post("download", "audio"); };
+  document.getElementById("video").onclick = function() { post("download", "video"); };
   document.getElementById("url").addEventListener("keydown", function(e) {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { post("download"); }
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); post("download", window.__initialMode || "video"); }
     if (e.key === "Escape") { post("cancel"); }
   });
   window.addEventListener("load", function() {
-    setMode(window.__initialMode || "video");
     var ta = document.getElementById("url");
     ta.focus();
     ta.selectionStart = ta.selectionEnd = ta.value.length;
@@ -1060,90 +872,57 @@ local URL_DIALOG_HTML = [[
 </html>
 ]]
 
-local function closeURLDialog()
-  if dialogWebview then
-      pcall(function() dialogWebview:delete() end)
-  end
-  dialogWebview = nil
-  dialogController = nil
+closePopup=function()
+  if popupWatcher then popupWatcher:stop(); popupWatcher=nil end
+  local w=dialogWebview; dialogWebview=nil; dialogController=nil
+  if w then pcall(function() w:delete() end) end
+  if not stopped then hs.timer.doAfter(0.05,showNextNotification) end
 end
-
-local function downloadFromURL()
-  -- Reopen fresh each time so the suggested mode tracks the current mode.
-  closeURLDialog()
-
-  local startMode = (mode == "audio") and "audio" or "video"
-
-  local controller = hs.webview.usercontent.new("autoDlp")
-  controller:injectScript({
-      source = "window.__initialMode = '" .. startMode .. "';",
-      injectionTime = "documentStart",
-  })
-
-  controller:setCallback(function(scriptMessage)
-      -- WKScriptMessage wraps the posted object as scriptMessage.body
-      local data = (type(scriptMessage) == "table") and scriptMessage.body or nil
-      if type(data) ~= "table" then return end
-      local action = data.action
-      local url    = data.url
-      local m      = data.mode
-
-      -- Defer so we never tear the webview down from inside its own message
-      -- pump; by then the posted data has been copied into plain locals.
-      hs.timer.doAfter(0, function()
-          if action == "cancel" then
-              closeURLDialog()
-          elseif action == "download" then
-              closeURLDialog()
-
-              url = tostring(url or ""):match("^%s*(.-)%s*$") or ""
-              if not url:match("^https?://") then
-                  notify({
-                      icon  = "⚠",
-                      title = "Invalid URL",
-                      message = "Please enter a valid http(s) link.",
-                      duration = 3,
-                  })
-                  return
-              end
-
-              local audioOnly = (m == "audio")
-              table.insert(queue, { url = url, audioOnly = audioOnly })
-              notify({
-                  icon  = "⬇",
-                  title = "Queued",
-                  message = (audioOnly and "Audio" or "Video") .. " download added manually",
-                  duration = 3,
-              })
-              processQueue()
-          end
-      end)
+local function closeURLDialog() closePopup() end
+openPopup=function(w,h,html,callback,initialMode)
+  closePopup()
+  if currentNotif then table.insert(notifyQueue,1,currentNotif); dismissNotification(true) end
+  local mb=menubar and menubar:frame()
+  local screen=hs.screen.mainScreen()
+  if mb then
+    for _,sc in ipairs(hs.screen.allScreens()) do local f=sc:fullFrame(); if mb.x>=f.x and mb.x<f.x+f.w and mb.y>=f.y and mb.y<f.y+f.h then screen=sc; break end end
+  end
+  local sf=screen:frame()
+  local x=mb and (mb.x+mb.w/2-w/2) or (sf.x+sf.w-w-8)
+  local y=mb and (mb.y+mb.h+6) or (sf.y+6)
+  local rect={x=math.max(sf.x+8,math.min(x,sf.x+sf.w-w-8)),y=math.max(sf.y,math.min(y,sf.y+sf.h-h)),w=w,h=h}
+  local controller=hs.webview.usercontent.new('autoDlp')
+  if initialMode then controller:injectScript({source="window.__initialMode = '"..initialMode.."';",injectionTime='documentStart'}) end
+  local view=hs.webview.new(rect,{developerExtrasEnabled=false},controller)
+  if not view then return nil end
+  controller:setCallback(function(message)
+    local data=type(message)=='table' and message.body
+    if type(data)~='table' then return end
+    hs.timer.doAfter(0,function() if not stopped and dialogWebview==view then callback(data) end end)
   end)
-
-  local sf = hs.screen.mainScreen():frame()
-  local w, h = 460, 252
-  local rect = {
-      x = sf.x + (sf.w - w) / 2,
-      y = sf.y + (sf.h - h) / 2,
-      w = w,
-      h = h,
-  }
-
-  local wv = hs.webview.newBrowser(rect, {
-      developerExtrasEnabled = false,
-  }, controller)
-
-  wv:windowTitle("Download from URL")
-  wv:deleteOnClose(true)
-  wv:closeOnEscape(false)
-  pcall(function() wv:darkMode(true) end)
-  wv:html(URL_DIALOG_HTML)
-  wv:show()
-  wv:bringToFront(true)
-  pcall(function() wv:hswindow():focus() end)
-
-  dialogWebview = wv
-  dialogController = controller
+  view:windowStyle(0):allowTextEntry(true):allowNewWindows(false):deleteOnClose(false)
+  view:level(hs.canvas.windowLevels.floating)
+  pcall(function() view:darkMode(true) end)
+  dialogWebview=view; dialogController=controller
+  view:html(html):show():bringToFront(true)
+  pcall(function() view:hswindow():focus() end)
+  popupWatcher=hs.eventtap.new({hs.eventtap.event.types.leftMouseDown,hs.eventtap.event.types.rightMouseDown},function()
+    local p=hs.mouse.absolutePosition()
+    if p.x<rect.x or p.x>rect.x+w or p.y<rect.y or p.y>rect.y+h then hs.timer.doAfter(0,function() if dialogWebview==view then closePopup() end end) end
+    return false
+  end)
+  popupWatcher:start()
+  return view
+end
+local function downloadFromURL()
+  local startMode=mode=='audio' and 'audio' or 'video'
+  openPopup(350,166,URL_DIALOG_HTML,function(data)
+    if data.action=='cancel' then closePopup(); return end
+    if data.action~='download' then return end
+    local url=tostring(data.url or ''):match('^%s*(.-)%s*$') or ''
+    if not host(url) or url:find('%s') then return end
+    closePopup(); enqueue(url,data.mode=='audio',true)
+  end,startMode)
 end
 
 -- ── Mode switching ──
@@ -1164,376 +943,41 @@ local function setMode(newMode)
   })
 end
 
--- ── Menu ──
-updateMenu = function()
-  local ac = activeCount()
-  -- Sum total active downloads, queued downloads, and pending batch items
-  local total = #queue + (pendingBatch and #pendingBatch or 0) + ac
-
-  if menubar then
-      menubar:setTitle(ICONS[mode] .. " " .. total)
-  end
-
-  local menu = {}
-
-  if pendingBatch then
-      local batchTag = (pendingBatchMode == "audio") and " Audio" or " Video"
-      table.insert(menu, { title = "Pending Batch (" .. #pendingBatch .. ")" .. batchTag })
-
-      table.insert(menu, {
-          title = "Start Now",
-          fn = function() startPendingBatch() end
-      })
-
-      table.insert(menu, {
-          title = "Cancel Pending Batch",
-          fn = function() cancelPending() end
-      })
-
-      table.insert(menu, { title = "-" })
-  end
-
-  -- Live status lines for active downloads (refreshed each time the menu is opened).
-  local active = {}
-  for _, s in pairs(activeSlots) do table.insert(active, s) end
-  table.sort(active, function(a, b) return a.seq < b.seq end)
-  if #active > 0 then
-      for _, s in ipairs(active) do
-          local status = (s.stage == "convert") and "Converting…" or (s.progress or "Starting…")
-          table.insert(menu, {
-              title = (s.audioOnly and "♪ " or "▶ ") .. status .. "  " .. shorten(s.url, 40),
-              disabled = true,
-          })
-      end
-      table.insert(menu, { title = "-" })
-  end
-
-  table.insert(menu, {
-      title = "Download URL…",
-      fn = function() downloadFromURL() end
-  })
-
-  table.insert(menu, { title = "-" })
-
-  table.insert(menu, {
-      title = (mode == "idle") and "✓ Idle" or "Idle",
-      fn = function() setMode("idle") end
-  })
-  table.insert(menu, {
-      title = (mode == "video") and "✓ Video" or "Video",
-      fn = function() setMode("video") end
-  })
-  table.insert(menu, {
-      title = (mode == "audio") and "✓ Audio" or "Audio",
-      fn = function() setMode("audio") end
-  })
-
-  table.insert(menu, { title = "-" })
-
-  table.insert(menu, {
-      title = "Stop All Downloads",
-      fn = function() cancelAll() end
-  })
-
-  table.insert(menu, {
-      title = "Open Download Folder",
-      fn = function() openPath(DOWNLOAD_DIR) end
-  })
-
-  lastMenu = menu
+updateMenu=function()
+  local count=0; for _ in pairs(jobs) do count=count+1 end
+  if menubar then menubar:setTitle(ICONS[mode]..' '..count) end
+  local m={}; local function add(t,f) m[#m+1]={title=t,fn=f,disabled=not f} end
+  local list={}; for _,j in pairs(jobs) do list[#list+1]=j end; table.sort(list,function(a,b) return a.id<b.id end)
+  for _,j in ipairs(list) do local job=j; m[#m+1]={title=shorten(job.stage..' '..(job.progress or '')..' '..(domain(job.url) or host(job.url) or 'Media')..' #'..job.id,90),menu={{title='Cancel #'..job.id,fn=function() cancelSlot(job) end}}} end
+  for id,j in pairs(failed) do local job=j; m[#m+1]={title='Failed #'..id..': '..shorten(job.reason,50),menu={{title='Retry',fn=function() retryJob(job) end},{title='Show scratch folder',fn=function() openPath(job.dir) end},{title='Discard',fn=function() if failed[job.id]==job then failed[job.id]=nil; cleanup(job); updateMenu() end end}}} end
+  add('Download URL…',downloadFromURL); m[#m+1]={title='-'}
+  for _,v in ipairs(MODES) do local choice=v; add((mode==choice and '✓ ' or '')..MODE_LABELS[choice],function() setMode(choice) end) end
+  local profiles={}; for _,v in ipairs({'Fast','Original','Editing'}) do local choice=v; profiles[#profiles+1]={title=(profile==choice and '✓ ' or '')..choice,fn=function() profile=choice; saveState(); updateMenu() end} end
+  m[#m+1]={title='Video quality: '..profile,menu=profiles}
+  add('Stop All Downloads',cancelAll); add('Open Download Folder',function() openPath(DOWNLOAD_DIR) end); add('Dependency Health Check',health); add('Update Dependencies…',upgrade); lastMenu=m
 end
-
--- ── Parallel download engine ──
--- yt-dlp exit handler. Runs once per attempt; cancelled slots were already cleaned up
--- by whoever cancelled them, so they only get a menu refresh here.
-local function onYtdlpExit(slot, exitCode)
-  if slot.watchdog then slot.watchdog:stop(); slot.watchdog = nil end
-
-  -- Flush any final line that arrived without a trailing newline.
-  for _, which in ipairs({ "out", "err" }) do
-      if slot.partial[which] ~= "" then
-          consumeLine(slot, slot.partial[which])
-          slot.partial[which] = ""
-      end
+if hs.auto_dlp_unload then pcall(hs.auto_dlp_unload) end
+mkdir(DOWNLOAD_DIR); mkdir(WORK_ROOT); mkdir(STATE:match('^(.*)/[^/]+$')); menubar=hs.menubar.new()
+cleanupTimer=hs.timer.doEvery(2,function()
+  local now=hs.timer.secondsSinceEpoch()
+  for _,j in pairs(active) do
+    if j.task and j.stopRequested and now-j.stopRequested>5 and not j.forceSent then j.forceSent=true; signalTask(j,true)
+    elseif j.task and not j.stopRequested and now-(j.lastActivity or now)>(j.timeout or STALL_SECONDS) then j.stalled=true; signalTask(j,false) end
   end
-
-  if slot.cancelled then
-      updateMenu()
-      return
-  end
-
-  print("================================")
-  print("URL:",  slot.url)
-  print("Mode:", slot.audioOnly and "Audio" or "Video")
-  print("Cookies:", slot.useCookies and COOKIE_BROWSER or "none")
-  print("Exit:", exitCode)
-  for _, line in ipairs(slot.log) do print(line) end
-  if slot.filePath then print("File:", slot.filePath) end
-  print("================================")
-
-  local function release()
-      if activeSlots[slot.key] == slot then activeSlots[slot.key] = nil end
-  end
-
-  if exitCode ~= 0 then
-      -- First attempt ran without cookies: retry once with them, unless the
-      -- error is clearly something cookies can't fix.
-      if not slot.useCookies and shouldRetryWithCookies(slot.lastError) then
-          slot.firstError = slot.lastError
-          slot.useCookies = true
-          print("Auto-dlp: failed without cookies, retrying with " .. COOKIE_BROWSER .. " cookies")
-          if launchYtdlp(slot) then
-              updateMenu()
-              return
-          end
-      end
-
-      release()
-      cleanupWork(slot)
-
-      -- If the cookie attempt died on cookie access itself (browser DB locked,
-      -- keychain denied...), the first attempt's error is the more useful one.
-      local reason = slot.lastError or slot.firstError
-      if slot.firstError and reason and reason:lower():find("cookie", 1, true) then
-          reason = slot.firstError
-      end
-      notifyFailed(slot.url, slot.audioOnly, cleanError(reason))
-      processQueue()
-      return
-  end
-
-  -- Succeeded only after the cookie retry: this site needs cookies, so skip the
-  -- doomed first attempt on its later downloads.
-  if REMEMBER_COOKIE_HOSTS and slot.useCookies and not slot.startedWithCookies then
-      cookieHosts[domainKey(slot.url)] = true
-  end
-
-  local filePath = slot.filePath
-  if not (filePath and hs.fs.attributes(filePath)) then
-      filePath = findOutputFile(slot.workDir)
-  end
-
-  if not filePath then
-      release()
-      cleanupWork(slot)
-      notifyFailed(slot.url, slot.audioOnly, "yt-dlp finished but produced no file")
-      processQueue()
-      return
-  end
-
-  -- Last step for every path (converted, unconverted, audio): move into DOWNLOAD_DIR
-  -- under a name that doesn't exist yet. History is only written once the file is there.
-  local function finish(path)
-      if slot.cancelled then return end
-
-      local dest, err = moveToFinal(path)
-      release()
-
-      if dest then
-          saveHistory(slot.key)
-          cleanupWork(slot)
-          notifyComplete(dest, slot.audioOnly)
-      else
-          print("Auto-dlp: could not move " .. path .. " (" .. tostring(err) .. ")")
-          notify({
-              icon  = "⚠",
-              title = "Couldn't Move File",
-              message = "Left in the hidden .work folder",
-              duration = 10,
-              buttons = {
-                  { label = "Show in Finder", fn = function() openPath("-R", path) end },
-              },
-          })
-      end
-      processQueue()
-  end
-
-  if slot.audioOnly or not TRANSCODE_TO_H264 then
-      finish(filePath)
-  else
-      ensureH264(slot, filePath, finish)
-  end
-end
-
--- Starts (or restarts) yt-dlp for a slot. Resets per-attempt state so the retry's
--- output and errors don't mix with the first attempt's. Partial files in the work
--- dir are kept, so yt-dlp can resume them on the cookie attempt.
-launchYtdlp = function(slot)
-  slot.partial   = { out = "", err = "" }
-  slot.log       = {}
-  slot.lastError = nil
-  slot.filePath  = nil
-  slot.stage     = "download"
-  slot.progress  = slot.useCookies and "Retrying with cookies…" or nil
-  armWatchdog(slot)
-
-  local task = hs.task.new(
-      YTDLP,
-      function(exitCode) onYtdlpExit(slot, exitCode) end,
-      makeStreamCallback(slot),
-      buildArgs(slot.url, slot.audioOnly, slot.workDir, slot.useCookies)
-  )
-
-  if not task then
-      if slot.watchdog then slot.watchdog:stop(); slot.watchdog = nil end
-      return false
-  end
-
-  slot.task = task
-  task:start()
-  return true
-end
-
-processQueue = function()
-  updateMenu()
-
-  while activeCount() < MAX_CONCURRENT and #queue > 0 do
-      local item = table.remove(queue, 1)
-      local key  = makeKey(item.url, item.audioOnly)
-
-      if not activeSlots[key] then
-          slotCounter = slotCounter + 1
-          local startWithCookies = REMEMBER_COOKIE_HOSTS and cookieHosts[domainKey(item.url)] or false
-          local slot = {
-              key       = key,
-              url       = item.url,
-              audioOnly = item.audioOnly,
-              seq       = slotCounter,
-              stage     = "download",
-              partial   = { out = "", err = "" },
-              log       = {},
-              workDir   = string.format("%s/%d-%d", WORK_ROOT, os.time(), slotCounter),
-              useCookies        = startWithCookies,   -- false = first attempt without cookies
-              startedWithCookies = startWithCookies,
-          }
-          os.execute('mkdir -p "' .. slot.workDir .. '"')
-          activeSlots[key] = slot
-
-          notifyDownloadStarted(item.url, item.audioOnly)
-
-          if not launchYtdlp(slot) then
-              killSlot(slot)
-              notifyFailed(item.url, item.audioOnly, "Could not launch yt-dlp")
-          end
-
-          updateMenu()
-      end
-  end
-end
-
--- UNLOAD FUNCTION (Crucial for /Spoons)
-function hs.auto_dlp_unload()
-   if clipboardWatcher then
-       clipboardWatcher:stop()
-       clipboardWatcher = nil
-   end
-   if rightClickWatcher then
-       rightClickWatcher:stop()
-       rightClickWatcher = nil
-   end
-   if pendingTimer then
-       pendingTimer:stop()
-       pendingTimer = nil
-   end
-   if cleanupTimer then
-       cleanupTimer:stop()
-       cleanupTimer = nil
-   end
-   closeURLDialog()
-   stopNotifTimers()
-   if notifCanvas then
-       pcall(function() notifCanvas:delete() end)
-       notifCanvas = nil
-   end
-   local slots = {}
-   for _, slot in pairs(activeSlots) do table.insert(slots, slot) end
-   for _, slot in ipairs(slots) do killSlot(slot) end
-   if menubar then
-       menubar:delete()
-       menubar = nil
-   end
-end
-
--- Chain onto hs.shutdownCallback instead of overwriting it, so other scripts
--- (aural.lua etc.) keep their own handlers. The guard stops wrappers stacking
--- when this file is reloaded without restarting Hammerspoon.
-if not hs._autoDlpShutdownHooked then
-  hs._autoDlpShutdownHooked = true
-  local prev = hs.shutdownCallback
-  hs.shutdownCallback = function()
-      if hs.auto_dlp_unload then hs.auto_dlp_unload() end
-      if prev then prev() end
-  end
-end
-
--- ── INITIALIZATION ──
-loadHistory()
-cleanupTempFiles()
-cleanupTimer = hs.timer.doEvery(86400, cleanupTempFiles)
-
-clipboardWatcher = hs.pasteboard.watcher.new(function()
-  if mode == "idle" then return end   -- Idle = monitoring off
-
-  local clipboard = hs.pasteboard.getContents()
-  if not clipboard or #clipboard < 10 then return end
-
-  local audioMode = (mode == "audio")
-  local urls = {}
-  local seen = {}
-
-  for url in clipboard:gmatch("https?://[%w%-%._~:/%?#%[%]@!$&%'%(%)%*%+,;=]+") do
-      local clean = url:gsub("[%.,%?!;]+$", "")
-      local key   = makeKey(clean, audioMode)
-
-      if isAllowed(clean)
-          and not history[key]
-          and not seen[clean]
-      then
-          local alreadyQueued = false
-          for _, item in ipairs(queue) do
-              if item.url == clean and item.audioOnly == audioMode then alreadyQueued = true; break end
-          end
-          if not alreadyQueued and not activeSlots[key] then
-              seen[clean] = true
-              table.insert(urls, clean)
-          end
-      end
-  end
-
-  if #urls == 0 then return end
-
-  dismissTagged("detected")
-  if pendingTimer then pendingTimer:stop() end
-
-  pendingBatch     = urls
-  pendingBatchMode = mode   -- lock batch to whatever mode was active at detection time
-  pendingDeadline  = hs.timer.secondsSinceEpoch() + COUNTDOWN_SECONDS
-
-  notify({
-      tag   = "detected",
-      icon  = "⬇",
-      title = "Media Detected (" .. #urls .. ")",
-      dynamicText = function()
-          local remaining = math.max(0, math.ceil(pendingDeadline - hs.timer.secondsSinceEpoch()))
-          local tag = (pendingBatchMode == "audio") and "Audio" or "Video"
-          return #urls .. " " .. tag .. " link(s) • auto-starting in " .. remaining .. "s"
-      end,
-      buttons = {
-          { label = "Start Now",  fn = function() startPendingBatch() end },
-          { label = "Cancel",     fn = function() cancelPending() end },
-          { label = "Cancel All", fn = function() cancelAll() end },
-      },
-      duration = COUNTDOWN_SECONDS + 3,
-  })
-  updateMenu()
-
-  pendingTimer = hs.timer.doAfter(COUNTDOWN_SECONDS, function()
-      startPendingBatch()
-  end)
+  processQueue()
 end)
-
+function hs.auto_dlp_unload()
+  stopped=true; if clipboardWatcher then clipboardWatcher:stop() end; if rightClickWatcher then rightClickWatcher:stop() end; if cleanupTimer then cleanupTimer:stop() end; if completionTimer then completionTimer:stop() end
+  closeURLDialog(); stopNotifTimers(); notifyQueue={}; if notifCanvas then pcall(function() notifCanvas:delete() end); notifCanvas=nil end
+  for _,j in pairs(active) do j.cancelled=true; if j.task then signalTask(j,false) end end
+  if menubar then menubar:delete(); menubar=nil end
+end
+if not hs._autoDlpShutdownHooked then hs._autoDlpShutdownHooked=true; local prev=hs.shutdownCallback; hs.shutdownCallback=function() if hs.auto_dlp_unload then hs.auto_dlp_unload() end; if prev then prev() end end end
+clipboardWatcher=hs.pasteboard.watcher.new(function()
+  if mode=='idle' then return end; local text=hs.pasteboard.getContents(); if not text then return end
+  for url in text:gmatch("https?://[%w%%%-%._~:/%?#%[%]@!$&%'%(%)%*%+,;=]+") do url=url:gsub('[%.,%?!;]+$',''); if domain(url) then enqueue(url,mode=='audio',false) end end
+end)
 clipboardWatcher:start()
-
 -- ── Left click = cycle Idle → Video → Audio → Idle ──
 local function cycleMode()
   local currentIndex = 1
@@ -1581,6 +1025,6 @@ updateMenu()
 notify({
   icon  = ICONS[mode],
   title = "Auto-dlp Ready",
-  message = "Left-click to switch modes • Right-click for the menu",
+  message = (deps['yt-dlp'] and deps.ffmpeg and deps.ffprobe) and "Left-click to switch modes • Right-click for the menu" or "Missing dependencies: use Dependency Health Check",
   duration = 4,
 })
