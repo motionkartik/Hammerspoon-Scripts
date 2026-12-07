@@ -1,4 +1,4 @@
--- gboard_clip.lua  (menubar edition)
+-- gboard_clip.lua (updated for index-izxGW1n_.js)
 -- Hammerspoon <-> Gboard web clipboard (jasonwu1994/Gboard-patches)
 -- Endpoints: POST /clipboard | GET /state | GET /status | GET /events (SSE)
 -- Every request carries ?code=<pairing>&clientId=<uuid>
@@ -22,10 +22,13 @@ local defaults = {
   autoReceive = true, autoSend = false, autoConnect = true, autoRescan = true,
   paused = false,       -- pause = no automatic sending or receiving
   popupEnabled = true,
+  transferNotifications = true,
   popupDuration = 3.5,
   popupMaxChars = 280,
   maxClipboardBytes = 2 * 1024 * 1024,
-  richText = false,
+  imageSync = true,
+  autoSendImages = true, -- independent of automatic text sending
+  maxImageBytes = 16 * 1024 * 1024,
   logLevel = "info",
 }
 local cfg = {}
@@ -44,13 +47,17 @@ local CURL = "/usr/bin/curl"
 ----------------------------------------------------------------
 -- STATE
 ----------------------------------------------------------------
-local clientId    = hs.host.uuid()
+local clientId    = hs.settings.get("gboardclip.clientId") or hs.host.uuid()
+hs.settings.set("gboardclip.clientId", clientId)
 local sseTask, retryTimer, pbWatcher, menubar
 local buf         = ""
 local wantOn      = false      -- user wants the connection up
 local connected   = false      -- got a `meta` event from the portal
 local clients     = {}         -- from `clients` events
-local lastApplied, lastSent, lastIncoming
+local pending, lastEventKey = {}, nil
+local receiveSerial = 0
+local portalInstanceId
+local applyClipboard, getClipboard, clearClipboard
 local lastCount   = hs.pasteboard.changeCount()
 local found       = {}         -- devices discovered by the LAN scan
 local scanning    = false
@@ -101,8 +108,8 @@ local function base()
 end
 
 local function url(path)
-  return string.format("%s%s?code=%s&clientId=%s", base(), path,
-    hs.http.encodeForQuery(cfg.code or ""), hs.http.encodeForQuery(clientId))
+  local sep = path:find("?", 1, true) and "&" or "?"
+  return base() .. path .. sep .. "code=" .. hs.http.encodeForQuery(cfg.code or "") .. "&clientId=" .. hs.http.encodeForQuery(clientId)
 end
 
 note = function(msg)
@@ -127,6 +134,7 @@ local function dismissPopup()
 end
 
 local ACCENT = {
+  sending={red=.38,green=.65,blue=.98}, failed={red=1,green=.41,blue=.38},
   send = { red = 0.35, green = 0.62, blue = 1.00 },   -- Mac -> phone (blue)
   recv = { red = 0.30, green = 0.85, blue = 0.50 },   -- phone -> Mac (green)
   info = { red = 0.72, green = 0.72, blue = 0.78 },   -- connected / resumed (grey)
@@ -136,6 +144,8 @@ local ACCENT = {
 
 local function showPopup(text, dir, opts)
   opts = opts or {}
+  if (dir == "send" or dir == "recv" or dir == "sending" or dir == "failed") and not cfg.transferNotifications then return end
+  if not cfg.popupEnabled then opts.image = nil end
   if not text or text == "" then return end
 
   -- Disabling previews hides clipboard contents, not synchronization feedback.
@@ -145,6 +155,8 @@ local function showPopup(text, dir, opts)
       text = "Sent to phone"
     elseif dir == "recv" then
       text = "Received from phone"
+    elseif dir == "sending" then text = "Sending clipboard…"
+    elseif dir == "failed" then text = "Transfer failed"
     elseif dir ~= "ask" then
       return
     end
@@ -165,7 +177,9 @@ local function showPopup(text, dir, opts)
     lines = lines + math.max(1, math.ceil((utf8.len(ln) or #ln) / 42))
   end
   lines = math.min(lines, 8)
-  local W, H = 340, lines * 17 + 22
+  local transfer = dir == "send" or dir == "recv" or dir == "sending" or dir == "failed"
+  local heading = ({send="Delivered to phone",recv="Copied from phone",sending="Sending…",failed="Transfer failed"})[dir]
+  local W, H = 340, lines * 17 + 22 + (transfer and 22 or 0) + (opts.image and 90 or 0)
 
   local sf = hs.screen.mainScreen():fullFrame()
   local ok, fr = pcall(function() return menubar and menubar:frame() end)
@@ -193,7 +207,9 @@ local function showPopup(text, dir, opts)
            frame = { x = 9, y = 10, w = 3, h = H - 20 } }
   c[4] = { type = "text", text = shown, textColor = { white = 1, alpha = 0.95 },
            textFont = ".AppleSystemUIFont", textSize = 13, textLineBreak = "wordWrap",
-           frame = { x = 20, y = 10, w = W - 32, h = H - 20 } }
+           frame = { x = 20, y = transfer and 32 or 10, w = W - 32, h = lines * 17 + 2 } }
+  if heading then c[5]={type="text",text=heading,textColor=accent,textSize=12,frame={x=20,y=9,w=W-32,h=20}} end
+  if opts.image then c[6]={type="image",image=opts.image,imageScaling="scaleProportionally",frame={x=20,y=H-92,w=110,h=80}} end
   c:mouseCallback(function(_, msg)
     if msg == "mouseDown" then
       local onClick = opts.onClick
@@ -210,13 +226,28 @@ end
 ----------------------------------------------------------------
 -- MENUBAR
 ----------------------------------------------------------------
+local settingsWindow, settingsController, openSettings, updateSettings
+local iconCache = {}
+local function statusIcon(state)
+  if iconCache[state] then return iconCache[state] end
+  local c = hs.canvas.new({x=0,y=0,w=22,h=22})
+  c[1]={type="rectangle",action="stroke",strokeColor={white=1,alpha=1},strokeWidth=1.7,roundedRectRadii={xRadius=2,yRadius=2},frame={x=4,y=4,w=13,h=16}}
+  c[2]={type="rectangle",action="fill",fillColor={white=1,alpha=1},roundedRectRadii={xRadius=1,yRadius=1},frame={x=8,y=2,w=6,h=5}}
+  local colors={connected={hex="#34C759"},paused={hex="#FF9500"},connecting={hex="#8E8E93"},disconnected={hex="#8E8E93"},transfer={hex="#007AFF"}}
+  c[3]={type="circle",action=state=="connecting" and "stroke" or "fill",fillColor=colors[state],strokeColor=colors[state],strokeWidth=1.5,center={x=17,y=17},radius=3.5}
+  local img=c:imageFromCanvas(); c:delete(); iconCache[state]=img; return img
+end
 local function refreshTitle()
   -- Every connection/pause state change passes through here, so this is also
   -- where the clipboard watcher is started or stopped (only runs when needed).
   if syncWatcher then syncWatcher() end
   if not menubar then return end
   -- Minimal single-glyph menu-bar presence; detailed state lives in the menu.
-  menubar:setTitle(connected and "▣" or (scanning and "◌" or "▢"))
+  local state = connected and (cfg.paused and "paused" or (next(pending) and "transfer" or "connected")) or ((scanning or wantOn) and "connecting" or "disconnected")
+  local ok, img = pcall(statusIcon, state)
+  if ok and img then menubar:setTitle(""); menubar:setIcon(img, false) else menubar:setTitle("▣") end
+  local signature=tostring(connected)..tostring(scanning)..tostring(wantOn)..cfg.host
+  if M.settingsSignature~=signature then M.settingsSignature=signature; if updateSettings then updateSettings() end end
   if menubar.setTooltip then
     local state = connected and (cfg.paused and "Paused" or "Connected")
       or (scanning and "Discovering devices") or (wantOn and "Reconnecting") or "Disconnected"
@@ -297,7 +328,8 @@ local function probe(ip, cb, quick)
   local connectTimeout = quick and "0.5" or "1"
   local maxTime = quick and "0.9" or "2"
   local t = hs.task.new(CURL,
-    function()
+    function(_, finalOut)
+      if out == "" then out = finalOut or "" end
       local ok, obj = pcall(hs.json.decode, out)
       probeTasks[ip] = nil
       if ok and type(obj) == "table" and type(obj.pairingRequired) == "boolean" then
@@ -375,7 +407,7 @@ end
 local function sweep(cb, isCurrent, onHit)
   local first, last, myip = localRange()
   if not first then
-    note("Subnet is unavailable or too large for a safe scan; use Bonjour or set the phone IP manually")
+    log("warn", "Subnet unavailable or too large; use manual IP")
     cb({})
     return
   end
@@ -480,223 +512,271 @@ end
 ----------------------------------------------------------------
 -- MENU
 ----------------------------------------------------------------
+local function findDevices()
+  if scanning then return end
+  M.scan(function(list)
+    if #list == 0 then note("No nearby phones found")
+    elseif #list == 1 then useDevice(list[1].ip)
+    elseif openSettings then openSettings("Devices") end
+  end)
+end
+local function diagnostics()
+  hs.pasteboard.setContents(table.concat({"Gboard Clipboard", "Host: "..cfg.host, "Port: "..httpPort(), "Discovery: "..lastDiscoveryMethod, "Last error: "..tostring(lastError or "none")}, "\n"))
+  lastCount=hs.pasteboard.changeCount()
+end
 local function buildMenu()
-  local state, symbol
-  if connected then state, symbol = (cfg.paused and "Paused" or "Connected"), (cfg.paused and "Ⅱ" or "●")
-  elseif scanning then state, symbol = "Finding your phone…", "◌"
-  elseif wantOn then state, symbol = "Reconnecting…", "◌"
-  else state, symbol = "Disconnected", "○" end
-
-  local items = {
-    { title = symbol .. "  " .. state .. (configured() and ("  ·  " .. cfg.host) or ""), disabled = true },
-    { title = "-" },
-  }
-
-  -- Primary actions only: keep the root menu short.
-  table.insert(items, { title = wantOn and "Disconnect" or "Connect",
-    fn = function() if wantOn then disconnect() else connect() end end })
-  table.insert(items, { title = "Send clipboard to phone  (⌃⌥⌘P)", disabled = not connected or cfg.paused,
-    fn = function() M.sendCurrent() end })
-  table.insert(items, { title = "Get clipboard from phone", disabled = not configured(), fn = function()
-    hs.http.asyncGet(url("/state"), nil, function(st, body)
-      if st ~= 200 then setError("Could not get clipboard (HTTP " .. tostring(st) .. ")"); return end
-      local ok, o = pcall(hs.json.decode, body or "")
-      if not ok or type(o) ~= "table" then setError("Phone returned an invalid clipboard response"); return end
-      if o.text and #o.text > 0 then
-        if byteCount(o.text) > (tonumber(cfg.maxClipboardBytes) or 2 * 1024 * 1024) then
-          setError("Incoming clipboard exceeds the configured size limit"); return
-        end
-        lastApplied = o.text
-        lastSyncAt, lastSyncDirection = os.time(), "Phone → Mac"
-        hs.pasteboard.setContents(o.text)
-        lastCount = hs.pasteboard.changeCount()
-        showPopup(o.text, "recv")
-      else hs.alert.show("Phone clipboard is empty", 0.8) end
-    end)
-  end })
-  table.insert(items, { title = "-" })
-  table.insert(items, { title = cfg.paused and "Resume syncing  (⌃⇧⌘P)" or "Pause syncing  (⌃⇧⌘P)",
-    disabled = not connected, fn = togglePause })
-
-  table.insert(items, { title = "Sync", menu = {
-    { title = "Automatically receive  ·  Phone → Mac", checked = cfg.autoReceive,
-      fn = function() cfg.autoReceive = not cfg.autoReceive; saveCfg() end },
-    { title = "Automatically send  ·  Mac → Phone", checked = cfg.autoSend,
-      fn = function() cfg.autoSend = not cfg.autoSend; saveCfg(); syncWatcher() end },
-    { title = "-" },
-    { title = "Connect when Hammerspoon starts", checked = cfg.autoConnect,
-      fn = function() cfg.autoConnect = not cfg.autoConnect; saveCfg() end },
-    { title = "Scan once if the phone is lost", checked = cfg.autoRescan,
-      fn = function() cfg.autoRescan = not cfg.autoRescan; saveCfg() end },
-  } })
-
-  local devices = {
-    { title = scanning and "Searching…" or "Find devices", disabled = scanning, fn = function()
-      M.scan(function(list)
-        if #list == 0 then note("No Gboard clipboard devices found")
-        elseif #list == 1 then useDevice(list[1].ip)
-        else note("Found " .. #list .. " devices; select one here") end
-      end)
-    end },
-  }
-  if #found > 0 then
-    table.insert(devices, { title = "-" })
-    for _, d in ipairs(found) do
-      table.insert(devices, { title = (d.name and (d.name .. "  ·  ") or "") .. d.ip,
-        checked = d.ip == cfg.host, fn = function() useDevice(d.ip) end })
-    end
-  end
-  table.insert(devices, { title = "-" })
-  table.insert(devices, { title = "Enter IP address…", fn = function()
-    prompt("Phone IP address", "Only needed if automatic discovery fails.", cfg.host, function(v)
-      local ip = (v or ""):gsub("%s+", "")
-      if validIPv4(ip) then useDevice(ip) else note("Enter a valid IPv4 address") end
-    end)
-  end })
-  table.insert(items, { title = "Devices", menu = devices })
-
-  table.insert(items, { title = "Settings", menu = {
-    { title = "Clipboard preview", checked = cfg.popupEnabled,
-      fn = function() cfg.popupEnabled = not cfg.popupEnabled; saveCfg() end },
-    { title = "Preview duration…", fn = function()
-      prompt("Preview duration", "Seconds (1–15)", tostring(cfg.popupDuration), function(v)
-        local n = tonumber(v); if n and n >= 1 and n <= 15 then cfg.popupDuration = n; saveCfg()
-        else note("Enter a value from 1 to 15") end
-      end)
-    end },
-    { title = "Preview length…", fn = function()
-      prompt("Preview length", "Characters (40–2000)", tostring(cfg.popupMaxChars), function(v)
-        local n = tonumber(v); if n and n >= 40 and n <= 2000 then cfg.popupMaxChars = math.floor(n); saveCfg()
-        else note("Enter a value from 40 to 2000") end
-      end)
-    end },
-    { title = "Optional rich-text data", checked = cfg.richText,
-      fn = function() cfg.richText = not cfg.richText; saveCfg() end },
-    { title = "-" },
-    { title = "HTTP port…", fn = function()
-      prompt("Portal HTTP port", "HTTPS port is HTTP port + 1.", tostring(httpPort()), function(v)
-        local n = tonumber(v)
-        if validPort(n) then cfg.port = n; saveCfg(); if wantOn then disconnect(); connect() end
-        else note("Port must be an integer from 1024 to 65534") end
-      end)
-    end },
-    { title = "Pairing code…", fn = function()
-      prompt("Pairing code", "Digits shown on the phone.", cfg.code, function(v)
-        cfg.code = (v or ""):gsub("%D", ""); saveCfg()
-        if wantOn then disconnect(); connect() end
-      end)
-    end },
-    { title = "Open portal in browser", disabled = not configured(), fn = function()
-      hs.urlevent.openURL(base() .. "/?code=" .. hs.http.encodeForQuery(cfg.code or ""))
-    end },
-  } })
-
-  local lastSync = lastSyncAt and (os.date("%H:%M", lastSyncAt) .. "  ·  " .. (lastSyncDirection or "")) or "Not yet"
-  table.insert(items, { title = "Activity", menu = {
-    { title = "Last sync  ·  " .. lastSync, disabled = true },
-    { title = "Connected clients  ·  " .. tostring(#clients), disabled = true },
-    { title = "Connection time  ·  " .. (connectionStartedAt and
-      (tostring(math.floor((os.time() - connectionStartedAt) / 60)) .. " min") or "—"), disabled = true },
-    { title = "-" },
-    { title = "Copy diagnostics", fn = function()
-      local report = table.concat({ "Gboard Clipboard diagnostics",
-        "State=" .. (connected and "connected" or (wantOn and "connecting" or "disconnected")),
-        "Host=" .. tostring(cfg.host), "Port=" .. tostring(httpPort()),
-        "Discovery=" .. tostring(lastDiscoveryMethod), "Reconnect attempts=" .. tostring(failCount),
-        "Last sync=" .. tostring(lastSyncAt), "Last error=" .. tostring(lastError or "none") }, "\n")
-      hs.pasteboard.setContents(report); note("Diagnostics copied")
-    end },
-  } })
-
-  table.insert(items, { title = "-" })
-  table.insert(items, { title = "Stop Gboard Clipboard", fn = function() M.stop() end })
+  local items = {{title=connected and (cfg.paused and "Gboard Clipboard · Paused" or "Gboard Clipboard · Connected") or (scanning and "Finding phone…" or (wantOn and "Connecting…" or "Gboard Clipboard · Disconnected")),disabled=true},{title="-"}}
+  local function add(title,fn,extra) local i=extra or {}; i.title=title;i.fn=fn;items[#items+1]=i end
+  if connected then
+    add("Send clipboard",function() M.sendCurrent() end,{disabled=cfg.paused})
+    add("Get phone clipboard",getClipboard)
+    items[#items+1]={title="-"}
+    add(cfg.paused and "Resume syncing" or "Pause syncing",togglePause)
+    add("Automatic sync…",function() openSettings("Sync") end,{checked=not cfg.paused and (cfg.autoReceive or cfg.autoSend or (cfg.imageSync and cfg.autoSendImages))})
+    add("Switch device…",function() openSettings("Devices") end)
+  elseif wantOn or scanning then add("Cancel connection",disconnect)
+  else add("Connect",connect);add("Find nearby devices",findDevices) end
+  items[#items+1]={title="-"}
+  add("Settings…",function() openSettings("General") end)
+  if connected then add("Disconnect",disconnect) end
   return items
 end
-
-----------------------------------------------------------------
--- SEND (Mac -> phone)
-----------------------------------------------------------------
-function M.send(text, richData)
-  if not configured() or not text or #text == 0 then return end
-  if byteCount(text) > (tonumber(cfg.maxClipboardBytes) or 2 * 1024 * 1024) then
-    setError("Clipboard is too large (" .. byteCount(text) .. " bytes); limit is " .. tostring(cfg.maxClipboardBytes) .. " bytes")
-    return
+local function esc(v) return tostring(v or ""):gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;"):gsub('"',"&quot;"):gsub("'","&#39;") end
+local settingsTab="General"
+local function settingsHTML()
+  local parts={[[<!doctype html><html><head><meta charset="utf-8"><style>
+  :root{color-scheme:light dark;font:14px -apple-system,BlinkMacSystemFont,sans-serif}body{margin:0;padding:22px;background:Canvas;color:CanvasText}nav{display:flex;gap:8px;margin-bottom:22px}button{font:inherit;border:1px solid #8885;border-radius:8px;padding:8px 12px;background:transparent;color:inherit;cursor:pointer}button.active{background:#007aff;color:white;border-color:#007aff}h2{font-size:19px;margin:0 0 5px}p{color:GrayText;font-size:12px;margin:0 0 18px}.line{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #8883}input[type=checkbox]{accent-color:#007aff;width:18px;height:18px}input,select{font:inherit;max-width:150px}small{color:GrayText}.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}</style></head><body><nav>]]}
+  local function put(v) parts[#parts+1]=v end
+  local function button(label,action,active) put('<button class="'..(active and 'active' or '')..'" onclick="send(\''..action..'\')">'..esc(label)..'</button>') end
+  for _,tab in ipairs({"General","Sync","Devices","Advanced"}) do button(tab,"tab:"..tab,settingsTab==tab) end
+  put('</nav><h2>'..settingsTab..'</h2>')
+  local function toggle(k,label) put('<label class="line">'..esc(label)..'<input type="checkbox" '..(cfg[k] and 'checked' or '')..' onchange="send(\'toggle:'..k..'\')"></label>') end
+  local function field(k,label,kind) put('<label class="line">'..esc(label)..'<input type="'..kind..'" value="'..esc(cfg[k])..'" onchange="send(\'field:'..k..'\',this.value)"></label>') end
+  if settingsTab=="General" then
+    put('<p>Connection and notification preferences.</p>');toggle("autoConnect","Connect on startup");toggle("autoRescan","Find phone again after connection loss");toggle("popupEnabled","Show clipboard contents and thumbnails");toggle("transferNotifications","Show transfer notifications");field("popupDuration","Preview duration (seconds)","number")
+  elseif settingsTab=="Sync" then
+    put('<p>Choose what is shared automatically. Clipboard screenshots are images.</p>');toggle("autoReceive","Receive from phone");toggle("autoSend","Send copied text");toggle("imageSync","Enable image transfer");toggle("autoSendImages","Send copied images and screenshots");toggle("paused","Pause automatic sync")
+  elseif settingsTab=="Devices" then
+    put('<p>'..(connected and 'Connected to your phone' or (scanning and 'Finding nearby phones…' or 'Not connected'))..'</p>')
+    for _,d in ipairs(found) do put('<div class="line">'..esc(d.name or 'Android phone')..' <small>'..esc(d.ip)..'</small>');button(d.ip==cfg.host and 'Selected' or 'Connect','device:'..d.ip);put('</div>') end
+    field("host","Phone IP address","text");field("code","Pairing code","password");put('<div class="actions">');button("Find nearby devices","scan");button("Connect","connect");put('</div>')
+  else
+    put('<p>Network configuration and troubleshooting.</p>');field("port","HTTP port","number");field("popupMaxChars","Preview length","number");put('<div class="line">Maximum image size <small>16 MiB</small></div><label class="line">Log level<select onchange="send(\'field:logLevel\',this.value)">');for _,v in ipairs({"error","warn","info","debug"}) do put('<option '..(cfg.logLevel==v and 'selected' or '')..'>'..v..'</option>') end;put('</select></label><div class="actions">');button("Copy diagnostics","diagnostics");button("Open web portal","portal");button("Clear phone clipboard","clear");button("Stop utility","stop");put('</div>')
   end
-  lastSent = text
-  local payload = { text = text, clientId = clientId, messageId = hs.host.uuid() }
-  if cfg.richText and type(richData) == "table" and type(richData.rtf) == "string" then
-    payload.richText = richData.rtf
-  end
-  local body = hs.json.encode(payload)
-  log("debug", "Sending clipboard payload: " .. #body .. " bytes")
-  hs.http.asyncPost(url("/clipboard"), body, { ["Content-Type"] = "application/json" },
-    function(status, responseBody)
-      if status == 200 then
-        lastSyncAt, lastSyncDirection, lastError = os.time(), "Mac → phone", nil
-        showPopup(text, "send")
-      elseif status == 401 or status == 403 then
-        lastError = "Authentication failed (HTTP " .. tostring(status) .. ")"
-        setError("Pairing code rejected; update it in the menu")
-      else setError("Send failed: HTTP " .. tostring(status)) end
+  put([[<script>function send(action,value){window.webkit.messageHandlers.gclipSettings.postMessage({action:action,value:value===undefined?null:value})}document.addEventListener("keydown",function(e){if(e.key==="Escape"){e.preventDefault();e.stopPropagation();send("close")}},true);</script></body></html>]])
+  return table.concat(parts)
+end
+updateSettings=function() if settingsWindow and settingsWindow:isVisible() then settingsWindow:html(settingsHTML()) end end
+openSettings=function(tab)
+  settingsTab=tab or settingsTab
+  if not settingsWindow then
+    settingsController=hs.webview.usercontent.new("gclipSettings")
+    settingsController:setCallback(function(msg)
+      local data=msg.body; if type(data)~="table" or type(data.action)~="string" then return end
+      local action,key=data.action:match("^(%w+):(.+)$");local v=data.value
+      if action=="tab" and ({General=true,Sync=true,Devices=true,Advanced=true})[key] then settingsTab=key
+      elseif action=="toggle" and ({autoConnect=true,autoRescan=true,popupEnabled=true,transferNotifications=true,autoReceive=true,autoSend=true,imageSync=true,autoSendImages=true,paused=true})[key] then cfg[key]=not cfg[key];saveCfg();refreshTitle()
+      elseif action=="field" then
+        local n=tonumber(v);local valid=false;local reconnect=wantOn
+        if key=="port" and validPort(n) then cfg.port=n;valid=true
+        elseif key=="host" and validIPv4(v) then if reconnect then disconnect() end;cfg.host=v;valid=true
+        elseif key=="code" and type(v)=="string" then cfg.code=v:gsub("%D","");valid=true
+        elseif key=="popupDuration" and n and n>=1 and n<=15 then cfg[key]=n;valid=true
+        elseif key=="popupMaxChars" and n and n>=40 and n<=2000 then cfg[key]=math.floor(n);valid=true
+        elseif key=="logLevel" and LOG_LEVELS[v] then cfg[key]=v;valid=true end
+        if valid then saveCfg();if reconnect and (key=="port" or key=="host" or key=="code") then disconnect();connect() end else note("Invalid setting") end
+      elseif action=="device" then useDevice(key)
+      elseif data.action=="scan" then findDevices()
+      elseif data.action=="connect" then disconnect();connect()
+      elseif data.action=="diagnostics" then diagnostics()
+      elseif data.action=="portal" and configured() then hs.urlevent.openURL(base().."/?code="..hs.http.encodeForQuery(cfg.code))
+      elseif data.action=="clear" and connected then clearClipboard()
+      elseif data.action=="close" then if settingsWindow then settingsWindow:hide() end;return
+      elseif data.action=="stop" then M.stop();return end
+      updateSettings()
     end)
+    local f=hs.screen.mainScreen():frame()
+    settingsWindow=hs.webview.new({x=f.x+(f.w-570)/2,y=f.y+(f.h-510)/2,w=570,h=510},{developerExtrasEnabled=false},settingsController)
+    settingsWindow:windowStyle({"titled","closable","miniaturizable","resizable"}):windowTitle("Gboard Clipboard Settings"):titleVisibility("visible"):transparent(false):allowTextEntry(true):closeOnEscape(true):deleteOnClose(false)
+  end
+  settingsWindow:html(settingsHTML()):show():bringToFront(true)
 end
 
-function M.sendCurrent()
-  local text = hs.pasteboard.getContents()
-  local rich
-  if cfg.richText and hs.pasteboard.readAll then
-    local ok, all = pcall(hs.pasteboard.readAll)
-    if ok and type(all) == "table" then
-      local rtf = all["public.rtf"] or all["text/rtf"]
-      if type(rtf) == "string" then rich = { rtf = rtf } end
+local function decode(body)
+  local ok, obj = pcall(hs.json.decode, body or "")
+  if ok and type(obj) == "table" then return obj end
+end
+
+local function finishAck(obj, fallback)
+  if type(obj) ~= "table" then return end
+  local id = obj.messageId or fallback
+  local item = id and pending[id]
+  if not item or (obj.clientId and obj.clientId ~= clientId) then return end
+  if obj.status ~= "applied" and obj.status ~= "failed" and type(obj.ok) ~= "boolean" then return end
+  pending[id] = nil
+  refreshTitle()
+  if item.timer then item.timer:stop() end
+  if obj.ok == false or obj.status == "failed" then
+    lastError="Phone failed to apply clipboard: " .. tostring(obj.error or "unknown error"); log("error",lastError); showPopup(lastError,"failed")
+  else
+    lastSyncAt, lastSyncDirection, lastError = os.time(), "Mac → phone", nil
+    showPopup(item.preview, "send", {image=item.image})
+  end
+end
+
+local function sendPayload(path, body, mime, id, preview, image)
+  local generation = connectionGeneration
+  local item = {preview = preview,image=image}
+  pending[id] = item
+  refreshTitle();showPopup(preview,"sending",{image=image})
+  item.timer = hs.timer.doAfter(20, function()
+    if pending[id] == item then pending[id] = nil; refreshTitle(); lastError="Phone acknowledgement timed out";showPopup(lastError,"failed") end
+  end)
+  hs.http.asyncPost(url(path), body, { ["Content-Type"] = mime }, function(status, response)
+    if generation ~= connectionGeneration or not pending[id] then return end
+    if status >= 200 and status < 300 then
+      finishAck(decode(response), id)
+    else
+      finishAck({ok=false, error=(status == 401 or status == 403) and "Pairing code rejected" or ("HTTP " .. tostring(status))}, id)
+    end
+  end)
+end
+
+function M.send(text)
+  if not connected or cfg.paused or type(text) ~= "string" or text == "" then return end
+  if #text > cfg.maxClipboardBytes then setError("Clipboard exceeds text size limit"); return end
+  local id = hs.host.uuid()
+  sendPayload("/clipboard", hs.json.encode({text=text, clientId=clientId, messageId=id}), "application/json", id, text)
+end
+
+local function sendImageBytes(bytes, mime, filename)
+  if type(bytes) ~= "string" or #bytes == 0 then setError("Empty image"); return end
+  if #bytes > cfg.maxImageBytes then setError("Image exceeds 16 MiB limit"); return end
+  local id = hs.host.uuid()
+  local thumbnail
+  if cfg.popupEnabled then local ok,img=pcall(hs.image.imageFromURL,"data:"..mime..";base64,"..hs.base64.encode(bytes));if ok then thumbnail=img end end
+  sendPayload("/clipboard-image?messageId=" .. hs.http.encodeForQuery(id) .. "&fileName=" .. hs.http.encodeForQuery(filename), bytes, mime, id, filename .. " · " .. string.format("%.1f MB",#bytes/1048576), thumbnail)
+end
+
+function M.sendImage(image)
+  if not connected or cfg.paused or not cfg.imageSync or not image then return end
+  local ok, encoded = pcall(function() return image:encodeAsURLString(true, "PNG") end)
+  local data = ok and type(encoded) == "string" and encoded:match("^data:image/[^;]+;base64,(.+)$")
+  if not data then setError("Could not encode clipboard image"); return end
+  sendImageBytes(hs.base64.decode(data), "image/png", "clipboard.png")
+end
+
+local function clipboardImage()
+  -- Preserve original PNG/JPEG bytes when available (including Retina screenshots).
+  for _, fmt in ipairs({{"public.png", "image/png", "clipboard.png"}, {"public.jpeg", "image/jpeg", "clipboard.jpg"}}) do
+    local ok, bytes = pcall(hs.pasteboard.readDataForUTI, nil, fmt[1])
+    if ok and type(bytes) == "string" and #bytes > 0 then return bytes, fmt[2], fmt[3] end
+  end
+  local ok, image = pcall(hs.pasteboard.readImage)
+  if ok and image then return nil, nil, nil, image end
+  -- Finder copies a file URL rather than bitmap data; only accept local image files.
+  local okURL, u = pcall(hs.pasteboard.readURL)
+  if okURL and type(u) == "string" and u:match("^file:///") then
+    local path = u:sub(8):gsub("%%(%x%x)", function(h) return string.char(tonumber(h,16)) end)
+    local ext = path:lower():match("%.([%w]+)$")
+    local allowed = {png=true,jpg=true,jpeg=true,tiff=true,tif=true,gif=true,webp=true,heic=true,bmp=true}
+    if allowed[ext] then
+      local success, img = pcall(hs.image.imageFromPath, path)
+      if success and img then return nil, nil, nil, img end
     end
   end
-  M.send(text, rich)
 end
 
-----------------------------------------------------------------
--- RECEIVE (phone -> Mac) via SSE through curl
-----------------------------------------------------------------
-local function handleEvent(name, data)
-  local ok, obj = pcall(hs.json.decode, data)
-  if not ok then obj = nil end
-
-  if name == "meta" then
-    local wasConnected = connected
-    connected = true; failCount = 0; retryDelay = 3; lastError = nil
-    autoScanUsed = false           -- healthy again: a future outage gets one scan
-    refreshTitle()
-    if not wasConnected then
-      showPopup("Connected to " .. cfg.host .. (cfg.paused and "  (paused)" or ""), "info")
-    end
-  elseif name == "clients" and obj then
-    clients = obj.clients or {}
-  elseif name == "clipboard" and obj and obj.text and #obj.text > 0 then
-    if obj.clientId == clientId then return end
-    if obj.text == lastSent or obj.text == lastApplied then return end
-    if obj.source == "desktop" then return end
-    if byteCount(obj.text) > (tonumber(cfg.maxClipboardBytes) or 2 * 1024 * 1024) then
-      setError("Incoming clipboard rejected: payload exceeds configured size limit")
+function M.sendCurrent(automatic)
+  if not connected or cfg.paused then return end
+  if cfg.imageSync then
+    local bytes, mime, filename, image = clipboardImage()
+    if bytes or image then
+      if automatic ~= true or cfg.autoSendImages then
+        if bytes then sendImageBytes(bytes, mime, filename) else M.sendImage(image) end
+      end
       return
     end
-    lastIncoming = obj.text
-    if cfg.autoReceive and not cfg.paused then
-      lastApplied = obj.text
-      local applied = false
-      if cfg.richText and type(obj.richText) == "string" and hs.pasteboard.writeAll then
-        local ok = pcall(hs.pasteboard.writeAll, { ["public.utf8-plain-text"] = obj.text, ["public.rtf"] = obj.richText })
-        applied = ok
-      end
-      if not applied then hs.pasteboard.setContents(obj.text) end
-      lastSyncAt, lastSyncDirection, lastError = os.time(), "phone → Mac", nil
-      lastCount = hs.pasteboard.changeCount()
-      showPopup(obj.text, "recv")
-    end
+  end
+  if automatic ~= true or cfg.autoSend then M.send(hs.pasteboard.getContents()) end
+end
+
+applyClipboard = function(obj, manual)
+  if type(obj) ~= "table" then return end
+  if not manual and (not cfg.autoReceive or cfg.paused or obj.clientId == clientId or obj.source == "desktop") then return end
+  local image = type(obj.imageId) == "string" and type(obj.imageUrl) == "string"
+  local text = type(obj.text) == "string" and obj.text or ""
+  if not image and text == "" then if manual then note("Phone clipboard is empty") end; return end
+  local key = table.concat({tostring(obj.source or ""), tostring(obj.clientId or ""), tostring(obj.updatedAtMs or ""), image and obj.imageId or text}, "|")
+  if not manual and key == lastEventKey then return end
+  receiveSerial = receiveSerial + 1
+  local serial, generation, count = receiveSerial, connectionGeneration, hs.pasteboard.changeCount()
+  local function applied(preview, thumbnail)
+    lastEventKey = key
+    lastCount = hs.pasteboard.changeCount()
+    lastSyncAt, lastSyncDirection, lastError = os.time(), "Phone → Mac", nil
+    showPopup(preview, "recv", {image=thumbnail})
+  end
+  if image then
+    if not cfg.imageSync then return end
+    -- Only fetch relative media paths from the paired portal, never arbitrary hosts.
+    local path = obj.imageUrl
+    if not path:match("^/media/[%w%._%-]+$") then setError("Unsupported image URL"); return end
+    if tonumber(obj.sizeBytes) and tonumber(obj.sizeBytes) > cfg.maxImageBytes then setError("Incoming image too large"); return end
+    hs.http.asyncGet(url(path), nil, function(status, body)
+      if generation ~= connectionGeneration or serial ~= receiveSerial or hs.pasteboard.changeCount() ~= count then return end
+      if not manual and (cfg.paused or not cfg.autoReceive) then return end
+      if status ~= 200 or type(body) ~= "string" or #body > cfg.maxImageBytes then setError("Image download failed or exceeded size limit"); return end
+      local mime = body:sub(1,8) == "\137PNG\r\n\26\n" and "image/png" or body:sub(1,3) == "\255\216\255" and "image/jpeg" or body:sub(1,3) == "GIF" and "image/gif" or (body:sub(1,4) == "RIFF" and body:sub(9,12) == "WEBP") and "image/webp"
+      if not mime then setError("Unsupported image format"); return end
+      local ok, img = pcall(hs.image.imageFromURL, "data:" .. mime .. ";base64," .. hs.base64.encode(body))
+      if not ok or not img or not hs.pasteboard.writeObjects(img) then setError("Could not copy image to Mac"); return end
+      applied("Image · "..string.format("%.1f MB",#body/1048576), img)
+    end)
+  else
+    if #text > cfg.maxClipboardBytes then setError("Incoming clipboard exceeds text size limit"); return end
+    if hs.pasteboard.setContents(text) == false then setError("Could not update Mac clipboard"); return end
+    applied(text)
+  end
+end
+
+getClipboard = function()
+  local generation = connectionGeneration
+  hs.http.asyncGet(url("/state"), nil, function(status, body)
+    if generation ~= connectionGeneration then return end
+    local obj = decode(body)
+    if status ~= 200 or not obj then setError("Could not read phone clipboard (HTTP " .. tostring(status) .. ")"); return end
+    applyClipboard(obj, true)
+  end)
+end
+
+clearClipboard = function()
+  hs.focus()
+  local button = hs.dialog.blockAlert("Clear phone clipboard?", "This clears the portal clipboard.", "Clear", "Cancel")
+  if button ~= "Clear" then return end
+  hs.http.asyncPost(url("/clear"), "", {}, function(status)
+    if status >= 200 and status < 300 then note("Portal clipboard cleared") else setError("Clear failed: HTTP " .. tostring(status)) end
+  end)
+end
+
+local function handleEvent(name, data)
+  local obj = decode(data)
+  if name == "meta" and obj and type(obj.portalInstanceId) == "string" and type(obj.clientId) == "string" and tonumber(obj.connectedAtMs) then
+    if portalInstanceId ~= obj.portalInstanceId then lastEventKey = nil end
+    portalInstanceId = obj.portalInstanceId
+    local wasConnected = connected
+    connected = true; failCount = 0; retryDelay = 3; lastError = nil; autoScanUsed = false
+    refreshTitle()
+    if not wasConnected then showPopup("Phone connected", "info") end
+  elseif name == "clients" and obj then
+    clients = type(obj.clients) == "table" and obj.clients or {}
+  elseif name == "clipboard" and obj then
+    applyClipboard(obj, false)
   elseif name == "kicked" then
-    setError("This Mac was kicked from the portal; check the pairing code and connected devices")
+    setError("This Mac was disconnected by the portal; check pairing")
     disconnect()
-  elseif name == "ack" and obj and obj.status == "failed" then
-    note("Phone failed to apply: " .. tostring(obj.error))
+  elseif name == "ack" then
+    finishAck(obj)
   end
 end
 
@@ -704,8 +784,9 @@ end
 -- endings per line instead of re-processing the whole buffer, only searches
 -- the newly arrived bytes for a delimiter, and trims the buffer once per chunk.
 local function feed(chunk)
-  local searchFrom = math.max(1, #buf - 2)   -- a delimiter may straddle two chunks
+  local searchFrom = math.max(1, #buf - 3)   -- a delimiter may straddle two chunks
   buf = buf .. chunk
+  if #buf > 8 * 1024 * 1024 then buf = ""; setError("Oversized SSE buffer"); return end
   local start = 1                            -- beginning of the unprocessed region
   while true do
     local s, e = buf:find("\r?\n\r?\n", math.max(start, searchFrom))
@@ -718,7 +799,7 @@ local function feed(chunk)
       local k, v = line:match("^(%w+):%s?(.*)$")
       if k == "event" then name = v elseif k == "data" then data[#data + 1] = v end
     end
-    if #data > 0 then handleEvent(name, table.concat(data, "\n")) end
+    if #data > 0 or name == "kicked" then handleEvent(name, table.concat(data, "\n")) end
   end
   if start > 1 then buf = buf:sub(start) end
 end
@@ -739,7 +820,8 @@ local function openStream()
 
       -- After 3 failed attempts: scan ONCE. Found -> reconnect (new IP if it moved).
       -- Not found, or already scanned this outage -> stop and ask; stay idle.
-      if cfg.autoRescan and failCount >= 3 and not scanning then
+      if failCount >= 3 and not scanning then
+        if not cfg.autoRescan then giveUp("Phone unreachable"); return end
         failCount = 0
         if autoScanUsed then giveUp("Phone unreachable"); return end
         autoScanUsed = true
@@ -748,8 +830,7 @@ local function openStream()
           local pick = pickDevice(list, cfg.host)
           if not pick then
             if #list > 1 then
-              note("Found " .. #list .. " devices — choose one from Devices")
-              disconnect()
+              disconnect(); openSettings("Devices")
             else
               giveUp("Phone not found")
             end
@@ -757,7 +838,7 @@ local function openStream()
           end
           if pick ~= cfg.host then
             cfg.host = pick; saveCfg()
-            note("Phone moved to " .. cfg.host .. " — reconnecting")
+            log("info", "Phone moved; reconnecting")
           end
           begin()
         end)
@@ -770,7 +851,7 @@ local function openStream()
       retryTimer = hs.timer.doAfter(retryDelay, openStream)
     end,
     function(_, out) if generation == connectionGeneration and out and #out > 0 then feed(out) end; return true end,
-    { "-sN", "--no-buffer", "--connect-timeout", "5",
+    { "-fsSN", "--no-buffer", "--connect-timeout", "5",
       "-H", "Accept: text/event-stream", url("/events") })
   sseTask = task
   task:start()
@@ -822,8 +903,7 @@ connect = function()
         saveCfg()
         begin()
       elseif #list > 1 then
-        note("Found " .. #list .. " devices — choose one from Devices")
-        disconnect()
+        disconnect(); openSettings("Devices")
       else
         giveUp("Phone not found")
       end
@@ -849,6 +929,10 @@ end
 
 disconnect = function()
   wantOn = false
+  for _, item in pairs(pending) do if item.timer then item.timer:stop() end end
+  pending = {}
+  receiveSerial = receiveSerial + 1
+  lastEventKey = nil
   connectionGeneration = connectionGeneration + 1
   if activeScanCancel then activeScanCancel(); activeScanCancel = nil end
   if retryTimer then retryTimer:stop(); retryTimer = nil end
@@ -869,15 +953,14 @@ end
 -- AUTO-SEND WATCHER (only runs while auto-send + connected + not paused)
 ----------------------------------------------------------------
 syncWatcher = function()
-  local need = cfg.autoSend and connected and not cfg.paused
+  local need = (cfg.autoSend or (cfg.imageSync and cfg.autoSendImages)) and connected and not cfg.paused
   if need and not pbWatcher then
     lastCount = hs.pasteboard.changeCount()   -- ignore anything copied while off
     pbWatcher = hs.timer.doEvery(0.5, function()
       local c = hs.pasteboard.changeCount()
       if c == lastCount then return end
       lastCount = c
-      local t = hs.pasteboard.getContents()
-      if t and t ~= lastApplied and t ~= lastSent then M.sendCurrent() end
+      M.sendCurrent(true)
     end)
   elseif not need and pbWatcher then
     pbWatcher:stop(); pbWatcher = nil
@@ -889,9 +972,21 @@ end
 ----------------------------------------------------------------
 function M.start()
   log("info", "Starting Gboard Clipboard")
-  if menubar then menubar:delete() end
+  if menubar then M.stop() end
   menubar = hs.menubar.new()
-  menubar:setMenu(buildMenu)
+  -- A right mouse event over the status item opens settings instead of the quick menu.
+  M.mouseTap=hs.eventtap.new({hs.eventtap.event.types.rightMouseDown},function()
+    if not menubar then return false end
+    local f=menubar:frame();local p=hs.mouse.absolutePosition()
+    if f and p.x>=f.x and p.x<=f.x+f.w and p.y>=f.y and p.y<=f.y+f.h then hs.timer.doAfter(0,function() openSettings("Advanced") end);return true end
+    return false
+  end):start()
+  -- popupMenu uses the menu provided via setMenu; use a separate off-bar menu.
+  M.quickMenu=hs.menubar.new(false); M.quickMenu:setMenu(buildMenu())
+  menubar:setClickCallback(function(mods)
+    if mods and mods.ctrl then openSettings("Advanced");return end
+    M.quickMenu:setMenu(buildMenu());local f=menubar:frame();M.quickMenu:popupMenu(f and {x=f.x,y=f.y+f.h} or hs.mouse.absolutePosition())
+  end)
   refreshTitle()
   if M.hk then M.hk:delete() end
   if M.sendHotkey then
@@ -912,10 +1007,14 @@ function M.stop()
   if pbWatcher then pbWatcher:stop(); pbWatcher = nil end
   if M.hk then M.hk:delete() end
   if M.pausehk then M.pausehk:delete() end
+  if M.mouseTap then M.mouseTap:stop(); M.mouseTap=nil end
+  if M.quickMenu then M.quickMenu:delete(); M.quickMenu=nil end
+  if settingsWindow then settingsWindow:delete(); settingsWindow=nil; settingsController=nil end
   if menubar then menubar:delete(); menubar = nil end
 end
 
 -- Spoonfeeder loads files with dofile(), which ignores return values,
 -- so the script starts itself and keeps a global to avoid garbage collection.
+if gclip and gclip.stop then gclip.stop() end
 gclip = M.start()
 return M
